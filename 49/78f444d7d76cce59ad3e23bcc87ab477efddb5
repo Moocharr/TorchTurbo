@@ -1,0 +1,507 @@
+tests/unit_tests/engine/test_packed_loss_scaling_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-346
+tests/unit_tests/parallel/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/qwen4_exp/test_ple_loading.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-175
+tests/unit_tests/parallel/test_fsdp_plan.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-132
+tests/integration_tests/cases/qwen3_5_moe/sft_2npu/config.yaml
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-112
+tests/unit_tests/models/deepseek_v4/test_packed_boundaries.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-338
+tests/unit_tests/registry/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/integration_tests/README.md
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-273
+tests/unit_tests/models/test_moe_experts.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-158
+tests/unit_tests/models/test_vision_balance_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-210
+tests/unit_tests/models/test_moe_probability_weighting.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-374
+tests/unit_tests/models/test_weight_converter_tied.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-72
+tests/unit_tests/integration/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/engine/test_muon_offload_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-162
+tests/unit_tests/utils/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/ops/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+src/torchturbo/models/bailing_hybrid/modeling_bailing_moe_v3.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1245-1246
+tests/unit_tests/engine/test_muon_optimizer.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-4132
+tests/unit_tests/models/deepseek_v4/inference/model.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-828
+tests/unit_tests/models/deepseek_v4/test_checkpoint_smoke.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-71
+tests/integration_tests/assets/tokenizer/qwen3_5_moe/preprocessor_config.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-21
+tests/unit_tests/engine/backends/fsdp2/test_cpu_resident_checkpoint.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-458
+tests/unit_tests/models/deepseek_v4/run_alignment.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-90
+tests/unit_tests/engine/test_packed_inputs.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-273
+tests/unit_tests/adapters/llamafactory_v0/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/engine/test_grouped_mlp_lora.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-118
+tests/unit_tests/models/deepseek_v4/test_indexer_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-245
+tests/unit_tests/models/modules/test_lm_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-601
+tests/unit_tests/ops/npu/test_npu_fused_rotary_pos_embedding.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-53
+tests/unit_tests/models/qwen4_exp/test_mfu.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-55
+tests/unit_tests/models/test_attention_npu.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-319
+tests/unit_tests/integration/test_integration.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-105
+tests/unit_tests/models/deepseek_v4/test_wo_absorption_lora.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-144
+tests/unit_tests/models/test_qk_clip_wiring.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-173
+tests/unit_tests/ops/npu/test_moe_permutation.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-312
+tests/integration_tests/assets/sft_test/data.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-42
+tests/unit_tests/models/qwen3_5/test_vision_balance_swift.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-202
+tests/unit_tests/models/deepseek_v4/test_mtp_router_padding.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-220
+tests/unit_tests/ops/providers/npu/test_varlen_metadata.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-136
+tests/unit_tests/utils/test_transformers_utils.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-154
+tests/unit_tests/adapters/msswift/test_qwen38_template.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-501
+tests/unit_tests/test_plugins.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-177
+tests/unit_tests/models/kimi_k25/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-58
+tests/unit_tests/ops/test_npu_matmul_add.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-31
+tests/unit_tests/ops/providers/npu/test_gdn_kkt.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-133
+tests/unit_tests/models/modules/attention/ulysses/test_input_rules.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-83
+tests/unit_tests/models/qwen4_exp/test_qsa_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-276
+.agents/skills/torchturbo-add-op/SKILL.md
+  s_9810fc06b0fec0::t_a6207da1a04f9f 19
+tests/unit_tests/engine/test_utils.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-87
+tests/unit_tests/models/deepseek_v4/test_post_attention_hc_ops.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-201
+tests/unit_tests/models/bailing_hybrid/test_model.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-101
+tests/unit_tests/ops/npu/test_fused_rms_norm.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-27
+tests/unit_tests/models/qwen3_5_moe/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-98
+tests/unit_tests/models/qwen4_exp/test_qsa_attention.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-316
+tests/unit_tests/adapters/llamafactory_v0/test_config.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-536
+tests/unit_tests/engine/backends/fsdp2/test_checkpoint_layout.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-225
+tests/integration_tests/metrics_comparer.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-218
+tests/integration_tests/suites.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-118
+tests/unit_tests/engine/test_config.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-774
+tests/unit_tests/ops/npu/conftest.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-11
+tests/integration_tests/assets/tokenizer/qwen3_5_moe/tokenizer_config.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-192
+tests/unit_tests/engine/test_model_fqn.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-209
+tests/unit_tests/models/llada2_moe/test_model.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-162
+tests/unit_tests/engine/backends/fsdp2/test_optimizer_memory.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-412
+tests/unit_tests/engine/backends/fsdp2/test_input_preparation.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-319
+tests/integration_tests/cases/bailing_v3/sft_16npu/config.yaml
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-80
+tests/unit_tests/ops/test_plugins.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-666
+tests/unit_tests/models/test_token_dispatcher.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-222
+tests/integration_tests/checkpoint_generator.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-175
+src/torchturbo/ops/providers/native/causal_conv1d.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 11-15,17,69-113
+tests/unit_tests/models/deepseek_v4/test_mtp.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-505
+tests/unit_tests/engine/backends/fsdp2/test_activation_checkpointing.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-331
+tests/unit_tests/scripts/test_dcp_to_hf.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-417
+tests/unit_tests/engine/test_checkpoint_metadata.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-205
+tests/unit_tests/models/qwen3_5/test_packed_inputs.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-338
+tests/unit_tests/runtime/npu_shmem_fixtures.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-31
+tests/unit_tests/models/test_moe_router.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-337
+tests/unit_tests/models/qwen3_5/test_vision_balance.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-229
+tests/unit_tests/models/bailing_hybrid/test_packed_attention_mask.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-175
+tests/unit_tests/engine/backends/fsdp2/test_checkpoint_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-277
+tests/unit_tests/models/test_moe_adapter_config.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-195
+tests/unit_tests/engine/test_qk_clip_plan.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-318
+tests/unit_tests/models/qwen4_exp/test_cpu_parameters.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-79
+tests/unit_tests/adapters/msswift/test_launcher.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-27
+tests/unit_tests/models/glm_moe_dsa/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/adapters/msswift/test_stages.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-83
+tests/unit_tests/adapters/msswift/test_registry.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-524
+tests/unit_tests/ops/npu/test_hybrid_ep.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-63
+tests/unit_tests/ops/test_npu_cross_entropy_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-125
+tests/unit_tests/models/deepseek_v4/compare_smla_loss_gn.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-274
+tests/unit_tests/ops/test_plugins_npu.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-49
+tests/unit_tests/models/qwen3_5/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-59
+tests/unit_tests/engine/backends/fsdp2/test_dcp_optimizer.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-173
+tests/unit_tests/models/test_moe_alltoall_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-196
+tests/unit_tests/models/qwen3_5_moe/test_moe.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-135
+tests/unit_tests/engine/backends/fsdp2/test_chunked_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-593
+tests/unit_tests/models/deepseek_v4/test_sp_kv_grad.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-106
+tests/unit_tests/models/qwen3_5/test_mtp.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-337
+tests/unit_tests/models/bailing_moe_v3_vl/test_lf_integration.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-542
+.agents/skills/torchturbo-add-op/references/integration-workflow.md
+  s_9810fc06b0fec0::t_a6207da1a04f9f 189,203,210,221,228
+tests/unit_tests/scripts/test_merge_lora_adapter.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-215
+tests/unit_tests/engine/backends/fsdp2/test_adamw_swap_checkpoint.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-328
+tests/unit_tests/ops/test_moe_permutation_providers.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-454
+tests/unit_tests/engine/test_peft_weights.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-99
+tests/unit_tests/engine/test_fsdp_muon_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-579
+tests/unit_tests/models/test_moe_routing_result.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-72
+tests/unit_tests/models/test_qk_clip_attention.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-406
+tests/unit_tests/models/test_base.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-114
+tests/unit_tests/ops/test_dispatch.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-1056
+tests/unit_tests/adapters/msswift/test_dpo_dataloader.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-106
+tests/unit_tests/models/test_moe_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-760
+tests/unit_tests/models/deepseek_v4/test_packed_inputs.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-255
+tests/unit_tests/models/qwen4_exp/test_multimodal.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-143
+tests/unit_tests/models/test_logits_to_keep.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-227
+tests/unit_tests/models/bailing_moe_v3_vl/test_lf_image_parity.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-247
+tests/unit_tests/ops/test_grouped_matmul.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-65
+tests/unit_tests/models/test_moonep_distributed_training_npu.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-59
+tests/unit_tests/detector/test_detector.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-116
+tests/unit_tests/engine/test_args.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-243
+tests/unit_tests/models/deepseek_v4/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/modules/test_cpu_resident.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-978
+tests/unit_tests/models/test_turbo_ulysses_attention.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-367
+tests/unit_tests/scripts/test_dequant.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-624
+tests/unit_tests/ops/npu/test_grouped_matmul.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-151
+tests/unit_tests/ops/test_hybrid_ep.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-92
+tests/unit_tests/models/qwen3_5/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/glm_moe_dsa/test_packed_inputs.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-37
+tests/unit_tests/engine/test_muon_redistribution.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-531
+tests/unit_tests/ops/test_moonep_npu_providers.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-37
+tests/unit_tests/registry/test_registry.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-145
+tests/unit_tests/engine/backends/fsdp2/test_cpu_offload_optimizer.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-408
+tests/integration_tests/cases/bailing_v3/sft_16npu/golden_values_npu.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-128
+tests/unit_tests/engine/backends/fsdp2/test_checkpoint_manager.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-948
+tests/unit_tests/engine/backends/fsdp2/test_dcp_ep_groups.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-92
+tests/unit_tests/models/qwen4_exp/test_qsa_folded_heads.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-51
+tests/unit_tests/ops/test_deepseek_v4_npu_providers.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-67
+tests/unit_tests/models/test_grouped_linear.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-52
+tests/integration_tests/cases/qwen3_5_moe/sft_2npu/golden_values_npu.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-162
+tests/unit_tests/models/qwen4_exp/test_ple.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-505
+tests/unit_tests/engine/test_core.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-1579
+tests/unit_tests/models/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/integration_tests/assets/tokenizer/bailing_hybrid/tokenizer.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-2058
+.agents/skills/torchturbo-add-config/SKILL.md
+  s_9810fc06b0fec0::t_a6207da1a04f9f 25-26,106-107,112
+tests/unit_tests/models/qwen4_exp/test_parallel_plan.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-85
+tests/unit_tests/models/modules/attention/gdn/test_forward.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-220
+tests/integration_tests/cases/qwen3_5_moe/sft_2cpu/golden_values_cpu.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-152
+tests/unit_tests/models/modules/attention/gdn/test_model_adapters.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-55
+tests/unit_tests/engine/backends/fsdp2/test_weight_saver_cpu_parameters.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-459
+tests/unit_tests/adapters/msswift/test_trainer_packed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-333
+tests/unit_tests/models/bailing_moe_v3_vl/test_model.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-1257
+tests/unit_tests/adapters/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/engine/backends/fsdp2/test_dspark_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-139
+tests/unit_tests/models/moonep_cpu_test_ops.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-101
+tests/unit_tests/models/modules/attention/ulysses/test_all_to_all_single_opt_in.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-197
+tests/unit_tests/models/test_vision_balance.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-418
+tests/unit_tests/engine/backends/fsdp2/test_weight_loader.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-228
+tests/unit_tests/models/deepseek_v4/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-159
+tests/unit_tests/models/test_attention_interface.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-791
+tests/unit_tests/models/bailing_hybrid/test_moe.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-228
+tests/unit_tests/engine/test_lr_scheduler.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-313
+tests/unit_tests/ops/test_packed_params.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-87
+tests/unit_tests/models/bailing_moe_v3_vl/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/integration_tests/assets/tokenizer/bailing_hybrid/tokenizer_config.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-194
+tests/unit_tests/models/test_virtual_expert_load_balancer.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-215
+tests/unit_tests/models/bailing_moe_v3_vl/test_optimizer_recipe.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-170
+tests/unit_tests/models/qwen3_moe/test_model.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-83
+tests/unit_tests/models/qwen4_exp/conftest.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-40
+tests/unit_tests/models/test_attention_transformer_engine.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-822
+tests/unit_tests/ops/npu/test_virtual_expert_grad_reduce.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-86
+tests/unit_tests/ops/providers/npu/test_gdn_l2norm.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-59
+tests/unit_tests/runtime/test_runtime.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-632
+tests/unit_tests/models/deepseek_v4/test_moe_ops.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-174
+tests/unit_tests/ops/npu/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/engine/backends/fsdp2/test_backend_plan.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-1357
+tests/unit_tests/engine/test_engine_config_loading.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-1483
+tests/unit_tests/runtime/test_npu_shmem.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-134
+tests/integration_tests/assets/sft_test/dataset_info.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-10
+tests/unit_tests/models/test_bailing_attention.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-288
+tests/unit_tests/models/qwen4_exp/test_model.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-981
+tests/unit_tests/models/qwen4_exp/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/scripts/test_dpo_scripts.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-61
+tests/unit_tests/models/test_qwen4_moe.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-167
+tests/unit_tests/models/deepseek_v4/test_sfa_padding_precision.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-130
+tests/unit_tests/models/moonep_training_reference.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-144
+tests/unit_tests/ops/test_kda_dispatch.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-98
+tests/unit_tests/runtime/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/qwen4_exp/test_multimodal_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-260
+tests/unit_tests/models/qwen4_exp/test_ple_precision_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-202
+tests/unit_tests/engine/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/deepseek_v4/test_alignment.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-706
+tests/unit_tests/adapters/llamafactory_v0/test_native_integration.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-168
+tests/unit_tests/engine/backends/fsdp2/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/engine/test_qk_clip_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-885
+tests/unit_tests/ops/npu/test_matmul_add.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-36
+tests/unit_tests/models/qwen3_moe/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-51
+tests/unit_tests/models/bailing_moe_v3_vl/test_swift_integration.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-822
+tests/unit_tests/models/deepseek_v4/test_ops_precision.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-510
+tests/unit_tests/ops/test_moe_permutation_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-462
+tests/unit_tests/adapters/llamafactory_v0/test_patches.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-796
+tests/unit_tests/models/qwen4_exp/test_ple_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-336
+src/torchturbo/models/base.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 11,68-72
+tests/unit_tests/engine/backends/fsdp2/test_cpu_offload_grad_scaling.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-113
+tests/unit_tests/ops/test_qsa.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-41
+tests/integration_tests/assets/tokenizer/qwen3_5_moe/video_preprocessor_config.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-21
+tests/unit_tests/models/bailing_hybrid/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-63
+tests/unit_tests/adapters/msswift/test_inputs_bridging.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-461
+src/torchturbo/ops/providers/native/gated_delta_rule.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 11-17,19,74-216
+tests/unit_tests/adapters/msswift/test_dpo_moe_loss.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-292
+tests/unit_tests/engine/test_freeze.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-260
+tests/unit_tests/models/bailing_moe_v3_vl/test_mfu.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-98
+tests/unit_tests/models/glm_moe_dsa/test_chunked_loss_contract.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-50
+tests/unit_tests/engine/backends/fsdp2/test_lora_checkpoint.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-180
+tests/unit_tests/models/qwen3_5/test_fused_ba_projection.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-29
+tests/unit_tests/models/test_moe_adapter_routing.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-243
+tests/unit_tests/models/qwen4_exp/test_group_rms_norm.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-39
+tests/unit_tests/ops/npu/test_plan_virtual_expert_routes.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-115
+tests/unit_tests/engine/test_input_validation.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-112
+tests/unit_tests/adapters/llamafactory_v0/test_trainer.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-418
+tests/unit_tests/ops/npu/test_virtual_expert_weight_exchange.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-34
+tests/unit_tests/adapters/msswift/test_config.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-867
+tests/unit_tests/engine/backends/fsdp2/test_weight_saver.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-145
+tests/unit_tests/models/test_vision_balance_communication.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-179
+tests/unit_tests/models/qwen4_exp/test_qsa_varlen.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-141
+tests/integration_tests/cases/qwen3_5_moe/sft_2cpu/config.yaml
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-105
+tests/unit_tests/models/deepseek_v4/test_turbo_vs_base_precision.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-97
+tests/unit_tests/models/qwen4_exp/test_reference.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-225
+tests/integration_tests/workflow.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-411
+tests/unit_tests/models/test_packed_ulysses_distributed.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-195
+tests/unit_tests/ops/npu/test_fused_swiglu.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-26
+tests/unit_tests/adapters/msswift/test_dpo_lora.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-259
+tests/unit_tests/models/bailing_moe_v3_vl/test_lf_text_parity.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-198
+tests/unit_tests/engine/backends/fsdp2/test_dcp_node_shared.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-712
+tests/unit_tests/models/kimi_k25/test_packed_attention_mask.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-261
+tests/unit_tests/detector/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/test_moonep_distributed_training.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-58
+tests/unit_tests/ops/npu/test_kda.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-104
+src/torchturbo/engine/backends/fsdp2/checkpoint/weight_saver.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 383
+tests/unit_tests/engine/backends/fsdp2/test_dcp.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-357
+tests/integration_tests/run_test.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-46
+tests/integration_tests/assets/tokenizer/qwen3_5_moe/tokenizer.json
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-2058
+tests/unit_tests/engine/backends/fsdp2/test_prefetch.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-809
+tests/unit_tests/engine/backends/__init__.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1
+tests/unit_tests/models/flash_attention_fakes.py
+  s_9810fc06b0fec0::t_a6207da1a04f9f 1-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "4978f444d7d76cce59ad3e23bcc87ab477efddb5",
+  "prompts": {},
+  "sessions": {
+    "s_9810fc06b0fec0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28874-e63b-72b1-9353-da098665ca33",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "张浩勇 <zhy01914376@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_700e86b2f90887": 4,
+    "t_a6207da1a04f9f": 4
+  }
+}
