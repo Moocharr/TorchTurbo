@@ -1,0 +1,31 @@
+tests/unit_tests/engine/backends/fsdp2/test_dcp_ep_groups.py
+  s_9810fc06b0fec0::t_1606738871e871 9,69
+  s_9810fc06b0fec0::t_f45a5142233a3a 56,68,70-81,104,106
+  s_9810fc06b0fec0::t_80dd1d626cfa34 1-8,10-55,57-67,82-103,105
+src/torchturbo/engine/backends/fsdp2/checkpoint/dcp.py
+  s_9810fc06b0fec0::t_9830a5a4f1e5bd 148-150
+  s_9810fc06b0fec0::t_f45a5142233a3a 145-147,154,389-390,411-415,425,442,446
+  s_9810fc06b0fec0::t_1606738871e871 388
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "e9ad82b0b52ad7744d6b718fad3d671be222a885",
+  "prompts": {},
+  "sessions": {
+    "s_9810fc06b0fec0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28874-e63b-72b1-9353-da098665ca33",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_1606738871e871": 8,
+    "t_80dd1d626cfa34": 5,
+    "t_9830a5a4f1e5bd": 10,
+    "t_f45a5142233a3a": 10
+  }
+}
