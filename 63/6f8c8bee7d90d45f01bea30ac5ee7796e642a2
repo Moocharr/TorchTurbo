@@ -1,0 +1,19 @@
+tests/unit_tests/engine/backends/fsdp2/test_activation_checkpointing.py
+  s_9810fc06b0fec0::t_52c3c7faba94dd 214,219,225,228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "636f8c8bee7d90d45f01bea30ac5ee7796e642a2",
+  "prompts": {},
+  "sessions": {
+    "s_9810fc06b0fec0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28874-e63b-72b1-9353-da098665ca33",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "张浩勇 <zhy01914376@antgroup.com>"
+    }
+  }
+}
