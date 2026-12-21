@@ -1,0 +1,25 @@
+src/torchturbo/utils/functools.py
+  s_9810fc06b0fec0::t_684f4e80d5ec44 4,17,21-30,58-59,77,82-89,91-95,101,107,110
+tests/unit_tests/utils/test_functools.py
+  s_9810fc06b0fec0::t_79419e87e25099 1-84
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "d245f861b4ee77ca26ad47fba47ade3ceb75e6f5",
+  "prompts": {},
+  "sessions": {
+    "s_9810fc06b0fec0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28874-e63b-72b1-9353-da098665ca33",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "张浩勇 <zhy01914376@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_684f4e80d5ec44": 5,
+    "t_79419e87e25099": 5
+  }
+}
