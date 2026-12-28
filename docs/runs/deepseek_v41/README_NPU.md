@@ -155,7 +155,10 @@ The LF gradient checkpointing request must match the Engine configuration.
 Keep `MODEL` pointing to the source HF checkpoint. To resume, set
 `RESUME_FROM_CHECKPOINT` to a complete native Trainer checkpoint such as
 `/output/v41-swift/checkpoint-1` and run the **same** launcher with
-`MAX_STEPS` set to the total target. Unset the resume variable for a new run.
+`MAX_STEPS` set to the original total target. Use an intermediate checkpoint
+to reproduce uninterrupted training. A completed cosine schedule can
+restore a zero learning rate even if you increase `MAX_STEPS`, leaving
+the first resumed update unchanged. Unset the resume variable for a new run.
 
 Both launchers and `engine.load_from_checkpoint` check Host Engram settings
 and the Indexer KL coefficient before restoring native weights. Checkpoints

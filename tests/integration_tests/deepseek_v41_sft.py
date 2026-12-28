@@ -10,9 +10,11 @@ import subprocess
 import sys
 
 import pytest
+import torch
 
+from torchturbo.engine.checkpoint.layout import HF_MODEL_DIR
 from unit_tests.adapters.deepseek_v41 import chat_tokenizer
-from unit_tests.models.deepseek_v41.test_host_engram_engine import make_fixture
+from unit_tests.models.deepseek_v41.test_host_engram_engine import hf_tensors, make_fixture
 
 
 @pytest.fixture(scope="module")
@@ -52,9 +54,7 @@ def dataset(tmp_path_factory):
     return root
 
 
-@pytest.mark.parametrize("framework", ["lf", "swift"])
-@pytest.mark.parametrize("ga", [1, 2])
-def test_distributed_token_count(dataset, tmp_path, framework, ga):
+def _train(dataset, output, framework, ga, steps, resume=None):
     launcher = Path(__file__).parents[2] / "scripts/runs/deepseek_v41" / f"{framework}_text_sft.sh"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -63,7 +63,8 @@ def test_distributed_token_count(dataset, tmp_path, framework, ga):
         os.environ,
         MODEL=str(dataset / "model"),
         DATASET_DIR=str(dataset),
-        OUTPUT_DIR=str(tmp_path),
+        OUTPUT_DIR=str(output),
+        RESUME_FROM_CHECKPOINT=str(resume) if resume else "",
         DATASET="tiny" if framework == "lf" else str(dataset / "train.jsonl"),
         NNODES="1",
         NODE_RANK="0",
@@ -73,7 +74,7 @@ def test_distributed_token_count(dataset, tmp_path, framework, ga):
         SP_SIZE="1",
         EP_SIZE="2",
         SEQ_LEN="32",
-        MAX_STEPS="1",
+        MAX_STEPS=str(steps),
         SAVE_STEPS="1",
         GRADIENT_ACCUMULATION_STEPS=str(ga),
         ACCELERATE_USE_CPU="true",
@@ -90,12 +91,25 @@ def test_distributed_token_count(dataset, tmp_path, framework, ga):
     else:
         cmd += ["--fp16", "false", "--dataloader_num_workers", "0"]
     run = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180, text=True)
-    checkpoint = tmp_path / "checkpoint-1"
     assert run.returncode == 0, run.stdout
+    checkpoint = output / f"checkpoint-{steps}"
     for rank in range(2):
         assert (checkpoint / f"rng_state_{rank}.pth").is_file()
     state = json.loads((checkpoint / "trainer_state.json").read_text())
-    assert state["global_step"] == 1
-    metrics = next(row for row in state["log_history"] if "grad_norm" in row)
+    assert state["global_step"] == steps
+    metrics = next(row for row in state["log_history"] if row["step"] == steps and "grad_norm" in row)
     for key in ("loss", "grad_norm"):
         assert math.isfinite(metrics[key]) and metrics[key] > 0
+    export = (checkpoint if framework == "swift" else output) / HF_MODEL_DIR
+    return (metrics["loss"], metrics["grad_norm"]), hf_tensors(export)
+
+
+@pytest.mark.parametrize("framework", ["lf", "swift"])
+@pytest.mark.parametrize("ga,steps", [(1, 2), (2, 1)])
+def test_distributed_token_count(dataset, tmp_path, framework, ga, steps):
+    output = tmp_path / "continuous"
+    expected = _train(dataset, output, framework, ga, steps)
+    if steps == 2:
+        # Resume midway through the same schedule, before the learning rate reaches zero.
+        actual = _train(dataset, tmp_path / "resumed", framework, ga, steps, resume=output / "checkpoint-1")
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

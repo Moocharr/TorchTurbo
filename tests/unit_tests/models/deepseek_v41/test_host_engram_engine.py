@@ -272,6 +272,13 @@ def exercise_engine(
     torch.save(step_evidence, root / f"{mode}-rank{rank}.pt")
 
 
+def hf_tensors(directory: Path) -> dict[str, torch.Tensor]:
+    index = json.loads((directory / HF_INDEX_FILE).read_text())["weight_map"]
+    tensors = {key: value for name in set(index.values()) for key, value in load_file(directory / name).items()}
+    assert tensors.keys() == index.keys()
+    return tensors
+
+
 def compare_runs(root: Path, world_size: int) -> None:
     for rank in range(world_size):
         native = torch.load(root / f"native-rank{rank}.pt", weights_only=True)
@@ -279,11 +286,7 @@ def compare_runs(root: Path, world_size: int) -> None:
         resumed = torch.load(root / f"resume-rank{rank}.pt", weights_only=True)
         torch.testing.assert_close(continuous, native, rtol=0, atol=0)
         torch.testing.assert_close(resumed, {2: continuous[2]}, rtol=0, atol=0)
-    exports = []
-    for mode in ("native", "continuous", "resume"):
-        directory = root / f"{mode}-hf" / HF_MODEL_DIR
-        index = json.loads((directory / HF_INDEX_FILE).read_text())["weight_map"]
-        exports.append({key: value for name in set(index.values()) for key, value in load_file(directory / name).items()})
+    exports = [hf_tensors(root / f"{mode}-hf" / HF_MODEL_DIR) for mode in ("native", "continuous", "resume")]
     for candidate in exports[1:]:
         torch.testing.assert_close(candidate, exports[0], rtol=0, atol=0)
     (root / "result.json").write_text(json.dumps({"ranks": world_size, "exact_hf_tensors": len(exports[0])}) + "\n")
