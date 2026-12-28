@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from types import MethodType
@@ -79,6 +80,37 @@ def _validate_sft_config(text: DeepseekV41TextConfig, engine_config: EngineConfi
         "DeepSeek V4.1 engram_host_offload=%s train_engram=%s indexer_kl_loss_coeff=%s",
         text.engram_host_offload, text.train_engram, text.indexer_kl_loss_coeff,
     )
+
+
+def validate_sft_resume(
+    current: DeepseekV41TextConfig, saved_text: dict[str, Any], *, model_path: str | None = None,
+) -> None:
+    """Check SFT settings and the frozen table's row mapping before native load."""
+    saved = DeepseekV41TextConfig(**saved_text)
+    if current.engram_host_offload != saved.engram_host_offload:
+        raise ValueError("engram_host_offload conflicts with the checkpoint.")
+    if current.indexer_kl_loss_coeff != saved.indexer_kl_loss_coeff:
+        raise ValueError("indexer_kl_loss_coeff conflicts with the checkpoint.")
+    if not current.engram_host_offload:
+        return
+    if current.engram_layout() != saved.engram_layout():
+        raise ValueError("Host Engram layout conflicts with the checkpoint.")
+    digest = saved_text.get("engram_token_map_digest", "")
+    if not re.fullmatch(r"v1:[0-9a-f]{64}", digest):
+        logger.warning_rank0("Cannot verify the Engram token map for this checkpoint.")
+        return
+
+    if model_path is None:
+        current_digest = current.engram_token_map_digest
+    else:
+        from transformers import AutoTokenizer
+
+        from .engram import build_compressed_token_map, token_map_digest
+
+        token_map, _ = build_compressed_token_map(AutoTokenizer.from_pretrained(model_path))
+        current_digest = token_map_digest(token_map)
+    if current_digest != digest:
+        raise ValueError("Engram token map mismatch between MODEL and the checkpoint.")
 
 
 def supervised_queries(labels: torch.Tensor, segments: torch.Tensor) -> torch.Tensor:
@@ -264,6 +296,9 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                     raise RuntimeError("Host Engram requires its BF16 source checkpoint rows.")
             self.engram_hash.build(get_device_runtime().device)
         self._freeze_fixed_parameters()
+
+    def validate_checkpoint_config(self, saved_config: dict[str, Any]) -> None:
+        validate_sft_resume(self.config.text_config, saved_config["text_config"])
 
     def get_weight_converter(
         self, parallel_context: dict[str, Any], model_path: str,

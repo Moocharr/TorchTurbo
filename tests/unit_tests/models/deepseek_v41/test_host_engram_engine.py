@@ -155,11 +155,24 @@ def test_host_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch):
         assert isinstance(table.weight, NodeSharedCPUResidentParameter)
         checkpoint = str(tmp_path / "native")
         engine.save_model(model, checkpoint, format=CheckpointFormat.NATIVE)
-        saved = load_metadata(checkpoint)["model_config"]
+        metadata = load_metadata(checkpoint)
+        saved = metadata["model_config"]
         digest = saved["text_config"]["engram_token_map_digest"]
         assert digest.startswith("v1:") and len(digest) == 67
         assert DeepseekV41Config.from_dict(saved).text_config.engram_token_map_digest == digest
         assert (source / "config.json").read_bytes() == original
+
+        table.weight.fill_(-1)
+        saved["text_config"]["engram_token_map_digest"] = token_map_digest([0, 1, 1, 2])
+        save_metadata(metadata, checkpoint)
+        with pytest.raises(ValueError, match="Engram token map mismatch"):
+            engine.load_from_checkpoint(model, checkpoint)
+        assert torch.all(table.weight == -1)
+        del saved["text_config"]["engram_token_map_digest"]
+        save_metadata(metadata, checkpoint)
+        engine.load_from_checkpoint(model, checkpoint)
+        torch.testing.assert_close(table.weight, _tensor(source, TABLE), atol=0, rtol=0)
+
         engine.save_model(model, str(tmp_path / "export"), format=CheckpointFormat.HF)
         exported = tmp_path / "export" / HF_MODEL_DIR
         restored = TorchTurboEngine(EngineConfig()).prepare_model(str(exported))

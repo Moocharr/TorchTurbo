@@ -45,35 +45,16 @@ fi
 if [[ -n ${RESUME_FROM_CHECKPOINT:-} ]]; then
     # Both Trainers build from MODEL before restoring native optimizer state.
     python - "$RESUME_FROM_CHECKPOINT" "$MODEL" <<'PY'
-import re
 import sys
 from torchturbo.engine.checkpoint.metadata import load_metadata
 from torchturbo.models.deepseek_v41 import DeepseekV41Config
+from torchturbo.models.deepseek_v41.model import validate_sft_resume
 
 metadata = load_metadata(sys.argv[1])
 if metadata is None:
     raise SystemExit("Expected a native TorchTurbo checkpoint with model metadata.")
-text = metadata["model_config"]["text_config"]
-if text["train_engram"]:
-    raise SystemExit("Cannot resume a checkpoint with trainable Engram tables.")
 current = DeepseekV41Config.from_pretrained(sys.argv[2]).text_config
-for key in ("engram_host_offload", "indexer_kl_loss_coeff"):
-    if getattr(current, key) != text[key]:
-        raise SystemExit(f"{key} conflicts with the checkpoint.")
-if text["engram_host_offload"]:
-    saved = DeepseekV41Config(text_config=text).text_config
-    if current.engram_layout() != saved.engram_layout():
-        raise SystemExit("Host Engram layout conflicts with the checkpoint.")
-    digest = text.get("engram_token_map_digest", "")
-    if re.fullmatch(r"v1:[0-9a-f]{64}", digest):
-        from transformers import AutoTokenizer
-        from torchturbo.models.deepseek_v41.engram import build_compressed_token_map, token_map_digest
-
-        token_map, _ = build_compressed_token_map(AutoTokenizer.from_pretrained(sys.argv[2]))
-        if token_map_digest(token_map) != digest:
-            raise SystemExit("Engram token map mismatch between MODEL and the checkpoint.")
-    else:
-        print("Warning: cannot verify the Engram token map for this checkpoint.", file=sys.stderr)
+validate_sft_resume(current, metadata["model_config"]["text_config"], model_path=sys.argv[2])
 PY
     SFT_ARGS+=(--resume_from_checkpoint "$RESUME_FROM_CHECKPOINT")
 fi
