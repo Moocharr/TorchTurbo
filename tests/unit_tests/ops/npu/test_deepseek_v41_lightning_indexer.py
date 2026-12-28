@@ -4,16 +4,16 @@ import pytest
 import torch
 
 from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41TextConfig
-from torchturbo.models.deepseek_v41.npu import check_indexer_kernels, select_indexer_blocks
 from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Indexer
+from torchturbo.models.deepseek_v41.npu import SequenceParallelContext, check_indexer_kernels, select_indexer_blocks
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
-from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import SequenceParallelContext
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime
 
 
 @pytest.mark.parametrize("ratio,candidate", [(1, False), (2, False), (1, True)])
-def test_fused_indexer_selects_only_the_valid_sample_blocks(ratio, candidate):
+@pytest.mark.parametrize("sp_size,rank", [(1, 0), (4, 1), (4, 3)])
+def test_fused_indexer_selects_only_the_valid_sample_blocks(ratio, candidate, sp_size, rank):
     runtime = get_device_runtime()
     if runtime.turbo_device is not TurboDevice.NPU:
         pytest.skip("The Lightning Indexer requires NPU.")
@@ -28,13 +28,15 @@ def test_fused_indexer_selects_only_the_valid_sample_blocks(ratio, candidate):
     )
     check_indexer_kernels(config)
     source = DeepseekV41Indexer(config, ratio, owns_k=True, is_candidate_source=candidate)
-    source.sequence_parallel = SequenceParallelContext(None, 1, 0)
+    source.sequence_parallel = SequenceParallelContext(None, sp_size, rank)
     bounds = torch.tensor([0, 7, 8, 13], dtype=torch.int32, device=device)
     geometry = PackedAttentionMetadata.from_boundaries(bounds, 16)
     nblocks = int((bounds.diff() // ratio).sum())
     q = (torch.randn(1, 16, 32, 128, device=device) * 0.1).to(torch.bfloat16)
     k = (torch.randn(1, nblocks, 128, device=device) * 0.1).to(torch.bfloat16)
     w = torch.randn(1, 16, 32, device=device).float()
+    span = source.sequence_parallel.span(16 // sp_size)
+    q, w = q[:, span], w[:, span]
     native, native_pool = source._select_blocks(q, w, k, None, geometry)
     actual, pool = select_indexer_blocks(source, q, w, k, None, geometry)
 
@@ -50,7 +52,7 @@ def test_fused_indexer_selects_only_the_valid_sample_blocks(ratio, candidate):
     if candidate:
         assert pool is not None and pool.numel() > 0
         consumer = DeepseekV41Indexer(config, ratio, owns_k=False, is_candidate_source=False)
-        consumer.sequence_parallel = SequenceParallelContext(None, 1, 0)
+        consumer.sequence_parallel = source.sequence_parallel
         native, _ = consumer._select_blocks(q, w, k, native_pool, geometry)
         actual, _ = select_indexer_blocks(consumer, q, w, k, pool, geometry)
         same_picks(native, actual)

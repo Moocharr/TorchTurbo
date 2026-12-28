@@ -135,8 +135,8 @@ def test_dispatcher_plugins_reach_model_calls(config, npu_dispatcher):
     metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 2], dtype=torch.int32), 2)
     hidden = norm(x)[..., :512]
     activated = npu._fused_swiglu(hidden, hidden, 0)
-    attention = npu.packed_sparse_attention(
-        hidden.unsqueeze(2), hidden, None, None, torch.zeros(1), 1.0, 0, metadata, 0,
+    attention = model.layers[0].attn.inner_attention_ops(
+        hidden.unsqueeze(2), hidden, None, None, None, torch.zeros(1), metadata=metadata,
     )
     latent = compressor(x, metadata)
     assert calls == ["rms_norm", "swiglu", "sparse_flash_mla", "compressor", "rms_norm"]

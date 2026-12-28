@@ -38,6 +38,11 @@ Its three MTP layers and their weights are skipped. TorchTurbo keeps the
 40 decoder compression ratios in the runtime configuration and HF export.
 Keep the original checkpoint configuration and files intact.
 
+A compressed layer that reuses KV must match the compression ratio of
+the most recent KV source. For fused attention, supply one packed token
+row with padding only at the right edge. The Engine passes global sample
+boundaries and slices the queries across SP ranks.
+
 ## Training Examples
 
 Use separate environments for ms-swift 4.4.2 and LLaMA-Factory 0.9.5.
@@ -150,14 +155,16 @@ The LF gradient checkpointing request must match the Engine configuration.
 Keep `MODEL` pointing to the source HF checkpoint. To resume, set
 `RESUME_FROM_CHECKPOINT` to a complete native Trainer checkpoint such as
 `/output/v41-swift/checkpoint-1` and run the **same** launcher with
-`MAX_STEPS` set to the total target. The launcher reads the saved Host
-layout and KL coefficient before model construction. Trainable table
-checkpoints and conflicting Host or KL settings fail before launch. Unset the resume variable for a new run.
+`MAX_STEPS` set to the total target. Unset the resume variable for a new run.
 
-For frozen Host tables the launchers compare the saved token map digest
-with the tokenizer in `MODEL`. A mismatch stops the launch. Older checkpoints
-without a recognized digest issue a warning. Use the original tokenizer for
-these checkpoints and when calling Engine resume directly.
+Both launchers and `engine.load_from_checkpoint` check Host Engram settings
+and the Indexer KL coefficient before restoring native weights. Checkpoints
+with trainable Engram tables are unsupported. For frozen Host tables,
+the ordered token map must match the saved digest.
+A tokenizer with the same vocabulary size can still map tokens to different
+rows. A mismatch stops the restore. When an older checkpoint lacks a
+recognized digest, the check warns and allows the restore to proceed.
+Use the original tokenizer in that case.
 
 Periodic saves include model and optimizer DCP plus scheduler state. The
 example exports HF weights at the final Swift checkpoint under
@@ -230,9 +237,7 @@ export TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR=1
 ```
 
 Keep Indexer KL and the parallel configuration unchanged for a Compressor
-comparison. This fallback can still use fused RMSNorm. The independent
-Torch precision reference uses ordinary Torch operations for both
-compression and normalization.
+comparison. This fallback can still use fused RMSNorm.
 
 Use SP1 and `text_config.indexer_kl_loss_coeff: 0` with NATIVE or CUSTOM.
 CUSTOM requires a matching provider for each operation, including
@@ -240,15 +245,16 @@ CUSTOM requires a matching provider for each operation, including
 implementation over a user override.
 With BF16 and AUTO on NPU, `on_parallelized` checks local model constraints
 and kernel availability after module replacement. The dispatcher selects
-providers by priority or `ops.overrides`. CSA2 calls `ops.compressor` for
+providers by priority or `ops.overrides`. An explicit `gated_activation`
+override takes precedence for routed experts. Shared experts can still
+use fused `swiglu` in the same run. CSA2 calls `ops.compressor` for
 pooling, then `ops.rms_norm`. When RMSNorm resolves to Native, the model
 keeps native RMSNorm and Compressor to preserve the BF16 output boundary.
 
 Use identical providers, overrides, precision and fusion settings on all
-ranks. Verify the enabled operations and selected implementations across
-ranks before training. Each rank selects locally, with no negotiated
-fallback. Inconsistent Indexer paths can issue different SP collectives.
-A Native Indexer fallback can require substantial memory for long sequences.
+ranks. Each rank selects locally. The fused Indexer scores local queries
+against the visible prefix of each sample's global compressed keys.
+The native Indexer can require substantial memory for long sequences.
 
 ### Indexer KL and Full-Checkpoint Verification
 

@@ -2,21 +2,80 @@
 
 import os
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import suppress
+from dataclasses import dataclass
 from types import MethodType
 from typing import Any, NamedTuple
 
 import torch
 from torch import nn
+from torch.distributed import ProcessGroup
+from torch.distributed.nn.functional import all_reduce
 
 from ...ops import ops
+from ..modules.attention.ulysses import all_gather_sp_with_grad_reduce
 from .configuration_deepseek_v41 import DeepseekV41TextConfig
 from .modeling_deepseek_v41 import (
+    DeepseekV41Attention,
     DeepseekV41Compressor,
     DeepseekV41Indexer,
-    SequenceParallelContext,
+    compressed_attention_target,
 )
 from .packed_metadata import PackedAttentionMetadata
+
+
+@dataclass(frozen=True)
+class SequenceParallelContext:
+    group: ProcessGroup | None
+    size: int
+    rank: int
+
+    def gather(self, rows: torch.Tensor) -> torch.Tensor:
+        return all_gather_sp_with_grad_reduce(rows, dim=1, sp_group=self.group, sp_size=self.size)
+
+    def span(self, local_width: int) -> slice:
+        start = self.rank * local_width
+        return slice(start, start + local_width)
+
+    def reduce_loss(self, loss: torch.Tensor) -> torch.Tensor:
+        if self.size == 1:
+            return loss
+        return all_reduce(loss, group=self.group)
+
+    def indexer_kl_sum(
+        self,
+        attention: DeepseekV41Attention,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_query: torch.Tensor,
+        original: torch.Tensor,
+        compressed: torch.Tensor | None,
+        window_slots: torch.Tensor,
+        selected: torch.Tensor | None,
+        key: torch.Tensor | None,
+        metadata: PackedAttentionMetadata,
+        supervised: torch.Tensor,
+    ) -> torch.Tensor:
+        indexer = attention.indexer
+        if key is None or compressed is None or selected is None or selected.size(-1) == 0:
+            # A different DP replica may use these parameters in the same step.
+            return sum(parameter.reshape(-1)[:0].float().sum() for parameter in indexer.parameters())
+        # Main attention supplies the detached target. Only the Indexer
+        # projections, including the source key projection, receive the KL gradient.
+        with torch.no_grad():
+            normalized = attention.q_norm(attention.wq_a(hidden_states))
+        query, weights = indexer.project_queries(
+            hidden_states.detach(), normalized, attention.inv_freq_yarn, position_ids,
+        )
+        target = compressed_attention_target(
+            attention_query, original, compressed, window_slots, selected,
+            attention.attn_sink, attention.inner_attention_ops.softmax_scale,
+        )
+        return packed_indexer_kl_sum(
+            query, key, weights, selected, target, supervised, metadata,
+            ratio=attention.compress_ratio, sp_rank=self.rank,
+        )
 
 
 def _check_mhc_input(x: torch.Tensor) -> None:
@@ -246,8 +305,17 @@ def check_indexer_kernels(config: DeepseekV41TextConfig) -> None:
     ops.get_impl("lightning_indexer_v2")
 
 
-def _cu(lengths: list[int], device: torch.device) -> torch.Tensor:
-    return torch.tensor([0, *lengths], dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+def _indexer_prefixes(
+    span: slice, sample_bounds: list[int], block_bounds: list[int], ratio: int,
+) -> Iterator[tuple[slice, slice, int]]:
+    """Pair local query rows with the global key prefix visible at their right edge."""
+    for begin, end, start in zip(sample_bounds[:-1], sample_bounds[1:], block_bounds[:-1], strict=True):
+        left, right = max(begin, span.start), min(end, span.stop)
+        if left >= right:
+            continue
+        count, residual = divmod(right - begin, ratio)
+        if count:
+            yield slice(left - span.start, right - span.start), slice(start, start + count), residual
 
 
 @torch.no_grad()
@@ -271,31 +339,24 @@ def select_indexer_blocks(
     if index_k is None or index_k.size(1) != block_bounds[-1]:
         raise ValueError("Fused Indexer expected the global complete-block key layout.")
 
-    q = context.gather(q)
-    weights = context.gather(weights)
-    token_ranges = []
-    token_lengths, block_lengths, residuals = [], [], []
-    offsets, visible = [], []
-    for sample in range(len(block_bounds) - 1):
-        block_start, block_end = block_bounds[sample:sample + 2]
-        if block_start == block_end:
-            continue
-        left, right = sample_bounds[sample:sample + 2]
-        length = right - left
-        token_ranges.append(torch.arange(left, right, device=q.device))
-        token_lengths.append(length)
-        block_lengths.append(block_end - block_start)
-        residuals.append(length % ratio)
-        offsets.append(torch.full((length, 1), block_start, device=q.device, dtype=torch.int32))
-        visible.append(torch.arange(1, length + 1, device=q.device).div(ratio, rounding_mode="floor")[:, None])
+    queries, keys, weight_parts = [], [], []
+    token_ranges, offsets, residuals = [], [], []
+    for rows, blocks, residual in _indexer_prefixes(span, sample_bounds, block_bounds, ratio):
+        queries.append(q[0, rows])
+        keys.append(index_k[0, blocks])
+        weight_parts.append(weights[0, rows])
+        token_ranges.append(torch.arange(rows.start, rows.stop, device=q.device))
+        offsets.append(q.new_full((rows.stop - rows.start, 1), blocks.start, dtype=torch.int32))
+        residuals.append(residual)
+    if not queries:
+        return q.new_full((1, local_width, self.index_topk), -1, dtype=torch.long), None
 
-    tokens = torch.cat(token_ranges)
-    query = q[0].index_select(0, tokens).to(torch.bfloat16).contiguous()
-    key = index_k[0].unsqueeze(1).to(torch.bfloat16).contiguous()
-    weight = weights[0].index_select(0, tokens).float().contiguous()
+    query = _pack(queries).to(torch.bfloat16).contiguous()
+    key = _pack(keys).unsqueeze(1).to(torch.bfloat16).contiguous()
+    weight = _pack(weight_parts).float().contiguous()
     kwargs = {
-        "cu_seqlens_q": _cu(token_lengths, q.device),
-        "cu_seqlens_k": _cu(block_lengths, q.device),
+        "cu_seqlens_q": _cumulative(queries),
+        "cu_seqlens_k": _cumulative(keys),
         "cmp_residual_k": None if ratio == 1 else torch.tensor(residuals, device=q.device, dtype=torch.int32),
         "max_seqlen_q": -1, "layout_q": "TND", "layout_k": "TND", "mask_mode": 3, "cmp_ratio": ratio,
     }
@@ -314,11 +375,16 @@ def select_indexer_blocks(
             candidate_block_size=self.candidate_block_size, **kwargs,
         )
     selected = selected.squeeze(1)
-    in_range = (selected >= 0) & (selected < torch.cat(visible))
-    global_picks = torch.where(in_range, selected + torch.cat(offsets), -1).long()
-    out = q.new_full((q.size(1), selected.size(-1)), -1, dtype=torch.long)
+    tokens = _pack(token_ranges)
+    positions = metadata.position_ids[0, span].index_select(0, tokens)
+    visible = (positions[:, None] + 1) // ratio
+    in_range = (selected >= 0) & (selected < visible)
+    global_picks = torch.where(in_range, selected + _pack(offsets), -1).long()
+    if tokens.numel() == local_width:
+        return global_picks.unsqueeze(0), pool
+    out = q.new_full((local_width, selected.size(-1)), -1, dtype=torch.long)
     out.index_copy_(0, tokens, global_picks)
-    return out[None, span].clone(), pool
+    return out.unsqueeze(0), pool
 
 
 # Fused CSA2 compressor
@@ -404,36 +470,29 @@ def packed_indexer_kl_sum(
     metadata.check_compressed_indices(shard, selected, ratio)
     sample_bounds = metadata.cu_seqlens.tolist()
     block_bounds = metadata.compressed_kv(ratio)[0].tolist()
-    start = shard.token_slice.start
     queries, keys, weight_parts, slots, probabilities, residuals = [], [], [], [], [], []
-    for sample, (begin, end) in enumerate(zip(sample_bounds[:-1], sample_bounds[1:], strict=True)):
-        left = max(begin, start) - start
-        right = min(end, shard.token_slice.stop) - start
-        if left >= right:
-            continue
-        prefix = start + right - begin
-        count, residual = divmod(prefix, ratio)
-        if count == 0:
-            continue
-        block_start = block_bounds[sample]
-        segment_slots = selected[0, left:right]
-        queries.append(query[0, left:right])
-        keys.append(key[0, block_start:block_start + count].unsqueeze(1))
-        weight_parts.append(weights[0, left:right])
-        slots.append(torch.where(segment_slots >= 0, segment_slots - block_start, -1).int().unsqueeze(1))
-        probabilities.append((targets[0, left:right] * supervised[0, left:right, None]).unsqueeze(1))
+    for rows, blocks, residual in _indexer_prefixes(shard.token_slice, sample_bounds, block_bounds, ratio):
+        segment_slots = selected[0, rows]
+        queries.append(query[0, rows])
+        keys.append(key[0, blocks].unsqueeze(1))
+        weight_parts.append(weights[0, rows])
+        slots.append(torch.where(segment_slots >= 0, segment_slots - blocks.start, -1).int().unsqueeze(1))
+        probabilities.append((targets[0, rows] * supervised[0, rows, None]).unsqueeze(1))
         residuals.append(residual)
     if not queries:
         return query.reshape(-1)[:0].float().sum() + key.reshape(-1)[:0].sum() + weights.reshape(-1)[:0].sum()
-    lengths_q = [item.size(0) for item in queries]
-    lengths_k = [item.size(0) for item in keys]
-    query_cu = query.new_tensor([0, *lengths_q], dtype=torch.int32).cumsum(0, dtype=torch.int32)
-    key_cu = query.new_tensor([0, *lengths_k], dtype=torch.int32).cumsum(0, dtype=torch.int32)
     return indexer_kl_sum(
-        torch.cat(queries).to(torch.bfloat16), torch.cat(keys).to(torch.bfloat16), torch.cat(weight_parts).float(),
-        torch.cat(slots), torch.cat(probabilities), query_cu=query_cu, key_cu=key_cu,
+        _pack(queries).to(torch.bfloat16), _pack(keys).to(torch.bfloat16), _pack(weight_parts).float(),
+        _pack(slots), _pack(probabilities), query_cu=_cumulative(queries), key_cu=_cumulative(keys),
         key_residual=query.new_tensor(residuals, dtype=torch.int32) if ratio > 1 else None,
-        ratio=ratio, max_query=max(lengths_q), max_key=max(lengths_k),
+        ratio=ratio, max_query=max(part.size(0) for part in queries), max_key=max(part.size(0) for part in keys),
+    )
+
+
+def _fused_inner_attention(self, q, kv, window_topk, kv_compress, compress_topk, attn_sink, *, metadata):
+    return packed_sparse_attention(
+        q, kv, kv_compress, compress_topk, attn_sink, self.softmax_scale,
+        self.compress_ratio, metadata, self.sp_rank,
     )
 
 
@@ -462,6 +521,9 @@ def install_sequence_parallel(
         layer.sequence_parallel = context
         layer.attn.sequence_parallel = context
         layer.attn.pre_attention_ops.sequence_parallel = context
+        inner = layer.attn.inner_attention_ops
+        inner.sp_rank = context.rank
+        inner.forward = MethodType(_fused_inner_attention, inner)
         if use_compressor and layer.is_kv_source and layer.attn.compress_ratio == 2:
             compressor = layer.attn.compressor
             compressor.forward = MethodType(compress_csa2, compressor)

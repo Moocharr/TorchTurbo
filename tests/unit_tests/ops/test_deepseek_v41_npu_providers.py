@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from torchturbo.models.deepseek_v41 import npu
-from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import SequenceParallelContext
+from torchturbo.models.deepseek_v41.npu import SequenceParallelContext
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
 from torchturbo.ops import OpDispatcher, OpPolicy, ops
 from torchturbo.ops.registry import registry
@@ -127,6 +127,26 @@ def test_indexer_source_consumer_and_plain_packed_offsets(vendor, monkeypatch, w
     for source in (candidates, None):
         selected, unused = npu.select_indexer_blocks(*inputs, source, metadata)
         assert torch.equal(selected, picks) and unused is None
+
+
+def test_sharded_indexer_uses_local_queries_and_visible_key_prefixes(monkeypatch):
+    def score(q, k, w, topk, **kwargs):
+        assert q.flatten().tolist() == w.flatten().tolist() == [4, 6, 7]
+        assert k.flatten().tolist() == [0, 1, 2]
+        assert kwargs["cu_seqlens_q"].tolist() == [0, 1, 3]
+        assert kwargs["cu_seqlens_k"].tolist() == [0, 2, 3]
+        assert kwargs["cmp_residual_k"].tolist() == [1, 0]
+        return torch.tensor([[[1]], [[0]], [[0]]], dtype=torch.int32), None
+
+    monkeypatch.setattr(npu, "ops", SimpleNamespace(lightning_indexer_v2=score))
+    index = SimpleNamespace(
+        sequence_parallel=SequenceParallelContext(None, 3, 1), compress_ratio=2, index_topk=1,
+        candidate_block_size=8, is_candidate_source=False,
+    )
+    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 5, 6, 11], dtype=torch.int32), 12)
+    q, k = torch.arange(4, 8).view(1, 4, 1, 1), torch.arange(4).view(1, 4, 1)
+    picks, _ = npu.select_indexer_blocks(index, q, q.squeeze(-1), k, None, metadata)
+    assert picks.flatten().tolist() == [1, -1, -1, 2]
 
 
 def test_compressor_packed_pages_casts_and_norm(vendor, monkeypatch):

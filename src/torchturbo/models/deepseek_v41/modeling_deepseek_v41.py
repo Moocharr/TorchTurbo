@@ -8,20 +8,17 @@ Packed masks use positive sample IDs and zero for padding.
 """
 
 import math
-from dataclasses import dataclass
 from functools import wraps
 from typing import Any, NamedTuple, NoReturn, Optional, Self
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed import ProcessGroup
 from transformers.cache_utils import Cache
 from transformers.generation import GenerationConfig, GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from ..modules.attention.ulysses import all_gather_sp_with_grad_reduce
 from . import packed_metadata as packed
 from .configuration_deepseek_v41 import DeepseekV41Config
 from .engram import DeepseekV41Engram, NgramHashState
@@ -337,20 +334,6 @@ def select_candidate_blocks_packed(
 # ---------------------------------------------------------------------------
 # Compressor and indexer.
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class SequenceParallelContext:
-    group: ProcessGroup | None
-    size: int
-    rank: int
-
-    def gather(self, rows: torch.Tensor) -> torch.Tensor:
-        return all_gather_sp_with_grad_reduce(rows, dim=1, sp_group=self.group, sp_size=self.size)
-
-    def span(self, local_width: int) -> slice:
-        start = self.rank * local_width
-        return slice(start, start + local_width)
 
 
 def compress_packed_kv(
@@ -691,6 +674,8 @@ class DeepseekV41InnerAttentionOps(nn.Module):
         attn_sink: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        *,
+        metadata: packed.PackedAttentionMetadata | None = None,
     ) -> torch.Tensor:
         if kv_compress is None:
             topk_idxs = window_topk
@@ -795,44 +780,6 @@ def compressed_attention_target(
         joint = torch.cat((window_logits, sink, compressed_logits), dim=-1).softmax(-1)
         targets.append(joint[..., -picks.size(-1):].mean(dim=2))
     return torch.cat(targets, dim=1)
-
-
-def layer_indexer_kl_sum(
-    attention: "DeepseekV41Attention",
-    hidden_states: torch.Tensor,
-    position_ids: torch.Tensor,
-    attention_query: torch.Tensor,
-    original: torch.Tensor,
-    compressed: torch.Tensor | None,
-    window_slots: torch.Tensor,
-    selected: torch.Tensor | None,
-    key: torch.Tensor | None,
-    metadata: packed.PackedAttentionMetadata,
-    supervised: torch.Tensor,
-) -> torch.Tensor | None:
-    indexer = attention.indexer
-    if indexer is None:
-        return None
-    if key is None or compressed is None or selected is None or selected.size(-1) == 0:
-        # A different DP replica may use these parameters in the same step.
-        return sum(parameter.reshape(-1)[:0].float().sum() for parameter in indexer.parameters())
-    # Main attention supplies the detached target. Only the Indexer
-    # projections, including the source key projection, receive the KL gradient.
-    with torch.no_grad():
-        normalized = attention.q_norm(attention.wq_a(hidden_states))
-    query, weights = indexer.project_queries(
-        hidden_states.detach(), normalized, attention.inv_freq_yarn, position_ids,
-    )
-    target = compressed_attention_target(
-        attention_query, original, compressed, window_slots, selected,
-        attention.attn_sink, attention.inner_attention_ops.softmax_scale,
-    )
-    from .npu import packed_indexer_kl_sum
-
-    return packed_indexer_kl_sum(
-        query, key, weights, selected, target, supervised, metadata,
-        ratio=attention.compress_ratio, sp_rank=attention.sequence_parallel.rank,
-    )
 
 
 class DeepseekV41Attention(nn.Module):
@@ -956,21 +903,15 @@ class DeepseekV41Attention(nn.Module):
             # Shared slots persist across the decoder stack. SWA layers only
             # consume original KV, even after a preceding CSA source.
             kv_compress = used_topk = None
+        o = self.inner_attention_ops(
+            q, kv, window_topk, kv_compress, used_topk, self.attn_sink, metadata=metadata,
+        )
         auxiliary_sum = None
-        if self.sequence_parallel is None:
-            o = self.inner_attention_ops(q, kv, window_topk, kv_compress, used_topk, self.attn_sink)
-        else:
-            from .npu import packed_sparse_attention
-
-            o = packed_sparse_attention(
-                q, kv, kv_compress, used_topk, self.attn_sink, self.inner_attention_ops.softmax_scale,
-                self.compress_ratio, metadata, self.sequence_parallel.rank,
+        if sft_kl_supervised is not None and self.indexer is not None:
+            auxiliary_sum = self.sequence_parallel.indexer_kl_sum(
+                self, hidden_states, position_ids, q, kv, kv_compress, window_topk,
+                used_topk, index_k, metadata, sft_kl_supervised,
             )
-            if sft_kl_supervised is not None:
-                auxiliary_sum = layer_indexer_kl_sum(
-                    self, hidden_states, position_ids, q, kv, kv_compress, window_topk,
-                    used_topk, index_k, metadata, sft_kl_supervised,
-                )
 
         inv_freq = self.inv_freq_yarn if self.compress_ratio > 0 else self.inv_freq_plain
         attn_output = self.post_attention_ops(
@@ -1687,10 +1628,5 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         )
         if auxiliary_terms:
             auxiliary_sum = torch.stack(auxiliary_terms).sum() * kl_coeff
-            if self.sequence_parallel.size > 1:
-                # Match the differentiable SP sum used for the main token loss.
-                auxiliary_sum = torch.distributed.nn.all_reduce(
-                    auxiliary_sum, op=torch.distributed.ReduceOp.SUM, group=self.sequence_parallel.group,
-                )
-            outputs.auxiliary_loss_sum = auxiliary_sum
+            outputs.auxiliary_loss_sum = self.sequence_parallel.reduce_loss(auxiliary_sum)
         return outputs
