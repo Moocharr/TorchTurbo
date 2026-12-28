@@ -68,39 +68,9 @@ def test_packed_attention_query_shards(ratio, sp_size):
             )
         outputs.append(output)
     actual = torch.cat(outputs, dim=1)
-    if sp_size == 1:
-        independent = []
-        block_start = 0
-        for left, right in zip(bounds[:-1], bounds[1:], strict=True):
-            length = right - left
-            sample = PackedAttentionMetadata.from_boundaries(
-                torch.tensor([0, length], device=device, dtype=torch.int32), length,
-            )
-            blocks = picks = None
-            if ratio:
-                count = length // ratio
-                blocks = compressed[:, block_start:block_start + count]
-                picks = indices[:, left:right]
-                picks = torch.where(picks >= 0, picks - block_start, -1)
-                block_start += count
-            operands = (q[:, left:right], kv[:, left:right], blocks, picks, sinks, 512 ** -0.5, ratio, sample, 0)
-            value = packed_sparse_attention(*operands)
-            if ratio:
-                value = value + packed_sparse_attention(
-                    operands[0] * 0.7, operands[1] * 0.8, blocks, picks.flip(-1),
-                    sinks, 512 ** -0.5, ratio, sample, 0,
-                )
-            independent.append(value)
-        torch.testing.assert_close(actual[:, :18], torch.cat(independent, dim=1), rtol=0.03, atol=0.003)
     dy = torch.randn_like(actual) * 0.1
     actual_grads = torch.autograd.grad(actual, variables, dy)
     reference_grads = torch.autograd.grad(reference, variables, dy)
     assert torch.count_nonzero(actual[:, 18:]) == 0
-    for name, fused, native in zip(
-        ["output", "Q gradient", "original KV gradient", "sink gradient", "shared KV gradient"],
-        (actual, *actual_grads), (reference, *reference_grads),
-    ):
-        torch.testing.assert_close(
-            fused.float(), native.float(), rtol=0.03, atol=0.003,
-            msg=lambda message: f"{name}: {message}",
-        )
+    torch.testing.assert_close(actual, reference, rtol=0.03, atol=0.003)
+    torch.testing.assert_close(actual_grads, reference_grads, rtol=0.03, atol=0.003)

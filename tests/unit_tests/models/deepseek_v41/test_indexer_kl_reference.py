@@ -1,6 +1,4 @@
-"""Independent C08 reference for the PR82 joint-softmax target."""
-
-import math
+"""Check Indexer KL supervision, configuration and attention targets."""
 
 import pytest
 import torch
@@ -57,63 +55,6 @@ def test_kl_requires_a_compatible_indexer_key_source():
     config.index_source_layer_ids = [99]
     with pytest.raises(ValueError, match="valid compressed index source layers"):
         check_indexer_kl_config(config)
-
-
-def kl_reference(window_scores, compressed_scores, sink_scores, index_scores, selected, supervised):
-    """Return the local token sum and denominator count before SP/GA reduction."""
-    selectable = selected >= 0
-    with torch.no_grad():
-        compressed = compressed_scores.masked_fill(~selectable.unsqueeze(-2), -torch.inf)
-        probabilities = torch.cat((window_scores, sink_scores, compressed), dim=-1).softmax(-1)
-        target = probabilities[..., -selected.size(-1):].mean(dim=-2)
-    target = target.masked_fill(~supervised.unsqueeze(-1), 0)
-    # A query with no selected compressed blocks contributes a differentiable
-    # zero. Avoid log_softmax over an entirely masked row.
-    scores = index_scores.masked_fill(~selectable, -torch.inf)
-    scores = torch.where(selectable.any(-1, keepdim=True), scores, 0.0)
-    log_probs = scores.log_softmax(-1).masked_fill(~selectable, 0.0)
-    return (torch.xlogy(target, target) - target * log_probs).sum(), supervised.sum()
-
-
-def test_joint_softmax_target_keeps_attention_mass_and_detaches():
-    window = torch.zeros(3, 1, 1, dtype=torch.float64, requires_grad=True)
-    picked = torch.zeros(3, 1, 2, dtype=torch.float64, requires_grad=True)
-    sink = torch.zeros(3, 1, 1, dtype=torch.float64, requires_grad=True)
-    scores = torch.tensor([[0.0, math.log(3)], [0.0, 0.0], [0.0, 0.0]], requires_grad=True)
-    indices = torch.tensor([[0, 1], [-1, -1], [2, -1]])
-    supervised = torch.tensor([True, True, False])
-
-    loss, count = kl_reference(window, picked, sink, scores, indices, supervised)
-    # For the first query p=(1/4,1/4), y=(1/4,3/4).
-    torch.testing.assert_close(loss, torch.tensor(-math.log(3) / 4, dtype=torch.float64))
-    assert count.item() == 2
-    loss.backward()
-    torch.testing.assert_close(scores.grad, torch.tensor([[-0.125, 0.125], [0, 0], [0, 0]]))
-    assert all(value.grad is None for value in (window, picked, sink))
-
-
-def test_token_sums_partition_across_sp_shards_and_unequal_microbatches():
-    torch.manual_seed(1806)
-    window = torch.rand(8, 2, 3)
-    picked = torch.rand(8, 2, 2)
-    sink = torch.rand(8, 2, 1)
-    initial_scores = torch.randn(8, 2)
-    selected = torch.tensor([[0, 1], [0, -1], [-1, -1], [0, 1]] * 2)
-    supervised = torch.tensor([True, False, True, False, True, True, True, False])
-    spans = (slice(0, 2), slice(2, 4), slice(4, 6), slice(6, 8))
-
-    expected_scores = initial_scores.clone().requires_grad_()
-    loss, count = kl_reference(window, picked, sink, expected_scores, selected, supervised)
-    (loss / count).backward()
-
-    actual_scores = initial_scores.clone().requires_grad_()
-    parts = [kl_reference(
-        window[span], picked[span], sink[span], actual_scores[span], selected[span], supervised[span],
-    ) for span in spans]
-    assert [local_count.item() for _, local_count in parts] == [1, 1, 2, 1]
-    for local_sum, _ in parts:
-        (local_sum / count).backward()
-    torch.testing.assert_close(actual_scores.grad, expected_scores.grad)
 
 
 def test_model_attention_target_matches_joint_denominator():

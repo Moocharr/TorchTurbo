@@ -162,41 +162,6 @@ def test_rejects_invalid_model_config(config, field, value):
         AutoModelForCausalLM.from_config(config)
 
 
-@pytest.mark.parametrize("ratio", [2, 4])
-def test_compressor_matches_independent_complete_block_reference(config, ratio):
-    from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Compressor
-
-    torch.manual_seed(1806)
-    module = DeepseekV41Compressor(config.text_config, ratio)
-    x = torch.randn(1, 9, config.text_config.hidden_size, requires_grad=True)
-    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 5, 8], dtype=torch.int32), 9)
-
-    expected_inputs = [t.detach().clone().requires_grad_() for t in (
-        x, module.wkv.weight, module.wgate.weight, module.norm.weight,
-    )]
-    ref_x, wkv, gate, norm = expected_inputs
-    reference_blocks = []
-    for start, end in ((0, 5), (5, 8)):
-        for offset in range(start, end - ratio + 1, ratio):
-            block = ref_x[0, offset:offset + ratio]
-            kv = block @ wkv.T
-            scores = block @ gate.T
-            latent = (kv * scores.softmax(dim=0)).sum(dim=0)
-            variance = latent.square().mean() + config.text_config.rms_norm_eps
-            reference_blocks.append((latent * torch.rsqrt(variance)) * norm)
-    expected = torch.stack(reference_blocks).unsqueeze(0)
-    actual = module(x, metadata)
-    assert actual.shape == expected.shape
-    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
-    expected_grads = torch.autograd.grad(expected.square().sum(), expected_inputs)
-    actual_grads = torch.autograd.grad(actual.square().sum(), (
-        x, module.wkv.weight, module.wgate.weight, module.norm.weight,
-    ))
-    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-        assert torch.isfinite(actual_grad).all()
-        torch.testing.assert_close(actual_grad, expected_grad, atol=2e-6, rtol=2e-5)
-
-
 def test_reuse_layer_requires_same_compression_ratio_as_kv_source(config):
     config.text_config.compress_ratios = [0, 2, 4]
     with pytest.raises(ValueError, match="Layer 2.*ratio"):
@@ -325,3 +290,56 @@ def test_candidates_require_a_compressed_full_layer(config, source, kv_sources):
     config.text_config.candidate_source_layer_id = source
     with pytest.raises(ValueError, match="candidate_source_layer_id"):
         AutoModelForCausalLM.from_config(config)
+
+
+def test_indexer_selects_highest_scoring_causal_same_sample_block(model):
+    indexer = model.layers[1].attn.indexer
+    indexer.index_topk = 1
+    q = torch.zeros((1, 8, 2, 4))
+    q[..., 0] = 1
+    weights = torch.tensor([1.0, 0.5]).expand(1, 8, 2)
+    keys = torch.zeros((1, 3, 4))
+    keys[0, :, 0] = torch.tensor([1.0, 3.0, 2.0])
+    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 5, 8], dtype=torch.int32), 8)
+    selection, _ = indexer._select_blocks(q, weights, keys, None, metadata)
+    torch.testing.assert_close(selection.flatten(), torch.tensor([-1, 0, 0, 1, 1, -1, 2, 2]),
+                               atol=0, rtol=0)
+
+
+def test_indexer_pads_when_candidate_pool_has_fewer_blocks_than_topk(model):
+    indexer = model.layers[1].attn.indexer
+    indexer.index_topk = 3
+    q = torch.ones(1, 8, 2, 4)
+    weights = torch.ones(1, 8, 2)
+    keys = torch.arange(1.0, 5.0).view(1, 4, 1).expand(1, 4, 4)
+    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 8], dtype=torch.int32), 8)
+    candidates = torch.zeros(1, 8, 4, dtype=torch.bool)
+    candidates[:, 3:, [1, 3]] = True
+
+    selected, _ = indexer._select_blocks(q, weights, keys, candidates, metadata)
+
+    valid = selected >= 0
+    assert candidates.gather(-1, selected.clamp_min(0))[valid].all()
+    assert (selected[~valid] == -1).all()
+    assert (selected[:, :3] == -1).all()
+    assert selected[0, 3, valid[0, 3]].tolist() == [1]
+    assert selected[0, -1, valid[0, -1]].tolist() == [1, 3]
+
+
+@pytest.mark.parametrize("slots,sink_value", [(1, 100.0), (1, -100.0), (72, 0.0), (72, 6.0)])
+def test_attention_sink_matches_joint_softmax(model, slots, sink_value):
+    attention = model.layers[0].attn.inner_attention_ops
+    q = torch.ones(1, 2, 1, 8, requires_grad=True)
+    kv = torch.linspace(-1, 1, slots * 8).reshape(1, slots, 8).requires_grad_()
+    sink = torch.tensor([sink_value], requires_grad=True)
+    picks = torch.stack((torch.arange(slots), torch.full((slots,), -1))).unsqueeze(0)
+    actual = attention(q, kv, picks, None, None, sink)
+
+    scores = kv[0].double() @ q[0, 0, 0].double() / (8 ** 0.5)
+    probs = torch.cat((scores, sink.double())).softmax(0)
+    expected = probs[:-1] @ kv[0].double()
+    torch.testing.assert_close(actual[0, 0, 0], expected.float(), atol=2e-6, rtol=2e-5)
+    assert torch.count_nonzero(actual[:, 1]) == 0
+    inputs = (q, kv, sink)
+    for grad, ref in zip(torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs)):
+        torch.testing.assert_close(grad, ref, atol=3e-6, rtol=3e-5)

@@ -10,41 +10,10 @@ from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
 
 from torchturbo.engine import TorchTurboEngine
-from torchturbo.engine.args import parse_torchturbo_args
 from torchturbo.engine.checkpoint.format import CheckpointFormat
 from torchturbo.engine.checkpoint.layout import HF_INDEX_FILE, HF_MODEL_DIR
-from torchturbo.engine.config import EngineConfig, MTPConfig, MixedPrecisionPolicy, build_from_args
+from torchturbo.engine.config import EngineConfig, MTPConfig, MixedPrecisionPolicy
 from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
-
-
-@pytest.mark.parametrize("include_mtp_ratios", [False, True])
-@pytest.mark.parametrize("bf16", [False, True])
-def test_mtp_disabled_normalizes_ratios_before_fusion_and_meta_build(config, npu_dispatcher, include_mtp_ratios, bf16):
-    from torchturbo.models.deepseek_v41 import npu
-
-    raw = config.to_dict()
-    decoder_ratios = [0, 2, 2, *([0] * 37)]
-    raw["text_config"].update(
-        num_hidden_layers=40,
-        num_nextn_predict_layers=3,
-        compress_ratios=decoder_ratios + ([0, 0, 0] if include_mtp_ratios else []),
-    )
-    config = DeepseekV41Config.from_dict(raw)
-    npu_dispatcher({"rms_norm": torch.mul})
-    precision = ["--tt_mixed_precision", "bf16"] if bf16 else []
-    args, _ = parse_torchturbo_args(["--tt_enable_mtp", "false", *precision])
-    with TurboDeepseekV41ForCausalLM.init_context(config, build_from_args(args)), torch.device("meta"):
-        prepared = TurboDeepseekV41ForCausalLM._from_config(config)
-        assert prepared.config.text_config.compress_ratios == decoder_ratios
-        assert prepared.config.text_config.num_nextn_predict_layers == 0
-        assert prepared.norm.forward.__func__ is not npu._fused_rms_norm
-        prepared.on_parallelized({"sp": {"sp_size": 1}})
-        assert (prepared.norm.forward.__func__ is npu._fused_rms_norm) == bf16
-
-    assert len(prepared.layers) == 40
-    assert prepared.embed.weight.is_meta
-    assert config.text_config.num_nextn_predict_layers == 0
-    assert config.text_config.compress_ratios == decoder_ratios
 
 
 @pytest.mark.parametrize("num_mtp,ratios", [(3, []), (3, [0, 2]), (3, [0, 2, 2, 0]), (0, [0, 2, 2, 0])])

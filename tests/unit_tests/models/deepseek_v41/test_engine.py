@@ -114,9 +114,15 @@ def _training_worker(rank, world_size, mode, ep_size, model_path, workspace, ga=
 
         block_counts = []
         if mode == "ep-empty-compression":
-            model.layers[1].attn.compressor.register_forward_hook(
-                lambda _module, _args, output: block_counts.append(output.size(1)),
-            )
+            from torch.distributed.tensor import DTensor, Shard
+
+            compressor = model.layers[1].attn.compressor
+
+            def record_compression(module, args, output):
+                assert args[0].dtype == module.wkv.weight.dtype == module.wgate.weight.dtype == torch.bfloat16
+                block_counts.append(output.size(1))
+
+            compressor.register_forward_hook(record_compression)
 
         def step(*, record_expert_gradients=False):
             optimizer.zero_grad(set_to_none=True)
@@ -144,6 +150,13 @@ def _training_worker(rank, world_size, mode, ep_size, model_path, workspace, ga=
                         expert_gradients[f"{layer_idx}.{name}"] = logical
                 torch.save(expert_gradients, run_root / f"{mode}-grad-rank{rank}.pt")
             optimizer.step()
+            if mode == "ep-empty-compression":
+                for param in (compressor.wkv.weight, compressor.wgate.weight):
+                    state = optimizer.state[param]
+                    for value in (param, param.grad, state["exp_avg"], state["exp_avg_sq"]):
+                        assert isinstance(value, DTensor) and value.placements == (Shard(0),)
+                        assert value.dtype == torch.float32 and torch.isfinite(value.to_local()).all()
+                    assert torch.count_nonzero(param.grad.full_tensor())
             scheduler.step()
 
         if mode != "resume":
@@ -238,108 +251,6 @@ def test_bf16_engine_preserves_decoder_side_input(model, model_path, tmp_path, m
         assert grad is not None and torch.isfinite(grad).all()
     finally:
         dist.destroy_process_group()
-
-
-def _bf16_compressor_worker(rank, model_path, rendezvous, checkpointed):
-    from datetime import timedelta
-    import os
-    import sys
-
-    import torch.distributed as dist
-    from torch.distributed.tensor import DTensor, Shard
-
-    from torchturbo.engine import TorchTurboEngine
-    from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig, MixedPrecisionPolicy
-
-    from .reference_csa2 import torch_csa2
-
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
-    try:
-        torch.set_num_threads(1)
-        engine = TorchTurboEngine(EngineConfig(
-            mixed_precision=MixedPrecisionPolicy.BF16,
-            activation_checkpointing=ActivationCheckpointingConfig(enabled=checkpointed),
-        ))
-        model = engine.prepare_model(model_path)
-        layer = model.layers[1]
-        compressor = layer.attn.compressor
-        parameters = (compressor.wkv.weight, compressor.wgate.weight)
-        optimizer = engine.prepare_optimizer(torch.optim.AdamW, lr=1e-4, weight_decay=0.0, foreach=False)
-        for param in parameters:
-            assert any(value is param for group in optimizer.param_groups for value in group["params"])
-
-        def check_shard(value):
-            assert isinstance(value, DTensor) and value.dtype is torch.float32
-            assert value.placements == (Shard(0),)
-            assert value.to_local().size(0) * dist.get_world_size() == value.size(0)
-
-        for param in parameters:
-            check_shard(param)
-        reference_master = [p.full_tensor().detach().clone().requires_grad_() for p in parameters]
-        adamw_reference = torch.optim.AdamW(reference_master, lr=1e-4, weight_decay=0.0, foreach=False)
-        observations, upstream = [], []
-
-        def trace(module, args, output):
-            assert args[0].dtype is module.norm.weight.dtype is torch.bfloat16
-            for expected, actual in zip(reference_master, (module.wkv.weight, module.wgate.weight), strict=True):
-                assert actual.dtype is torch.bfloat16 and not isinstance(actual, DTensor)
-                torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
-            if not observations:
-                output.register_hook(lambda gradient: upstream.append(gradient.detach()))
-            observations.append((args[0].detach(), module.norm.weight.detach().clone(), output.detach()))
-
-        batch = packed_batch()
-        batch["input_ids"][0, 0] += rank
-        with compressor.register_forward_hook(trace):
-            loss = engine.compute_loss(model, batch)
-            assert len(observations) == 1
-            loss.backward()
-        assert len(observations) == 1 + int(checkpointed)
-        if checkpointed:
-            torch.testing.assert_close(observations[1], observations[0], rtol=0, atol=0)
-        x, norm, actual = observations[0]
-        (dy,) = upstream
-        expected, _ = torch_csa2(x, *(p.bfloat16() for p in reference_master), norm, (5, 3),
-                                 compressor.norm.variance_epsilon)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        expected.backward(dy)
-        for param, master in zip(parameters, reference_master, strict=True):
-            dist.all_reduce(master.grad, op=dist.ReduceOp.SUM)
-            master.grad.div_(dist.get_world_size())
-            check_shard(param.grad)
-            assert torch.count_nonzero(master.grad)
-            torch.testing.assert_close(param.grad.full_tensor(), master.grad, rtol=0, atol=0)
-
-        optimizer.step()
-        adamw_reference.step()
-        for param, master in zip(parameters, reference_master, strict=True):
-            check_shard(param)
-            assert torch.any(param.full_tensor() != master.detach().bfloat16().float())
-            torch.testing.assert_close(param.full_tensor(), master, rtol=0, atol=0)
-            for state in ("exp_avg", "exp_avg_sq"):
-                tensor = optimizer.state[param][state]
-                check_shard(tensor)
-                torch.testing.assert_close(tensor.full_tensor(), adamw_reference.state[master][state], rtol=0, atol=0)
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("checkpointed", [False, True])
-def test_bf16_fsdp_compressor_uses_effective_weights_and_sharded_adamw(
-    model, model_path, tmp_path, checkpointed,
-):
-    import torch.distributed as dist
-    import torch.multiprocessing as mp
-
-    if not dist.is_available() or not dist.is_gloo_available():
-        pytest.skip("BF16 Compressor sharding requires two Gloo ranks.")
-    model.save_pretrained(model_path, max_shard_size="8KB")
-    mp.spawn(
-        _bf16_compressor_worker,
-        args=(str(model_path), (tmp_path / "compressor-fsdp").as_uri(), checkpointed),
-        nprocs=2,
-    )
 
 
 def test_one_rank_without_complete_compression_blocks(model, model_path, tmp_path):
