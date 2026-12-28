@@ -197,6 +197,12 @@ def test_compressor_matches_independent_complete_block_reference(config, ratio):
         torch.testing.assert_close(actual_grad, expected_grad, atol=2e-6, rtol=2e-5)
 
 
+def test_reuse_layer_requires_same_compression_ratio_as_kv_source(config):
+    config.text_config.compress_ratios = [0, 2, 4]
+    with pytest.raises(ValueError, match="Layer 2.*ratio"):
+        AutoModelForCausalLM.from_config(config)
+
+
 def test_kv_source_without_own_indexer(config):
     config.text_config.index_source_layer_ids = []
     model = AutoModelForCausalLM.from_config(config)

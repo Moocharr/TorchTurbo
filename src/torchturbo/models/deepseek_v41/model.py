@@ -232,6 +232,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         # Native RMSNorm rounds before scaling. Keep the model's FP32 scale and final cast.
         rms_norm = dispatcher.get_impl("rms_norm").op_spec().kind is OpImplKind.CUSTOM
         swiglu = dispatcher.get_impl("swiglu").op_spec().kind is OpImplKind.CUSTOM
+        fused_grouped = swiglu and "gated_activation" not in dispatcher.overrides
 
         # These optional kernels have no Torch provider. Keep the original methods if absent.
         mhc_pre = mhc_post = False
@@ -253,7 +254,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                 module.forward = MethodType(npu._fused_mhc_post, module)
             if swiglu and isinstance(module, DeepseekV41Expert):
                 module._activate = MethodType(npu._fused_shared_activation, module)
-            if swiglu and isinstance(module, GroupedMLP):
+            if fused_grouped and isinstance(module, GroupedMLP):
                 module.activation_func = MethodType(npu._fused_grouped_activation, module)
 
         sparse_attention = False

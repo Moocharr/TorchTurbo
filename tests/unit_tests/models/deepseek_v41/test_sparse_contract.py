@@ -34,6 +34,12 @@ def test_window_attention_does_not_consume_preceding_csa_slots(config):
     assert torch.autograd.grad(output.sum(), compressed, allow_unused=True)[0] is None
 
 
+@pytest.mark.parametrize("mask", [[[0, 1, 1]], [[1, 0, 2]], [[1, 1], [2, 2]]])
+def test_fused_attention_requires_one_right_padded_row(mask):
+    with pytest.raises(ValueError, match="Fused attention"):
+        metadata_from_segments(torch.tensor(mask))
+
+
 def test_global_padding_placeholder_keeps_zero_gradient_edges():
     width = 8
     geometry = metadata_from_segments(torch.zeros(1, width, dtype=torch.long))

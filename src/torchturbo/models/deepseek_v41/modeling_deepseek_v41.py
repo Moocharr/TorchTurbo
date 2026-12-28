@@ -1429,7 +1429,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 or candidate_source not in text_config.index_source_layer_ids
             ):
                 raise ValueError("candidate_source_layer_id must identify a joint KV and index source.")
-        topk_ratio = None
+        kv_ratio = topk_ratio = None
         for layer, ratio in enumerate(text_config.compress_ratios):
             indexes = layer in text_config.index_source_layer_ids
             if indexes and 0 <= candidate_source < layer and ratio > 0:
@@ -1439,7 +1439,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                         f"Layer {layer} cannot reuse candidates from ratio {candidate_ratio} at ratio {ratio}."
                     )
             if layer not in text_config.kv_source_layer_ids:
+                if ratio > 0 and ratio != kv_ratio:
+                    raise ValueError(f"Layer {layer} requires a preceding KV source with ratio {ratio}.")
                 continue
+            kv_ratio = ratio
             if indexes:
                 topk_ratio = ratio
             elif topk_ratio is not None and ratio != topk_ratio:

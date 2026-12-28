@@ -194,7 +194,11 @@ class PackedAttentionMetadata:
 
 def metadata_from_segments(segments: torch.Tensor) -> PackedAttentionMetadata:
     """Rebuild forward-local metadata from the validated packed input mask."""
+    if segments.size(0) != 1:
+        raise ValueError("Fused attention expects one packed token row.")
     ids, lengths = torch.unique_consecutive(segments[0], return_counts=True)
+    if (ids[:-1] <= 0).any():
+        raise ValueError("Fused attention only supports right padding.")
     lengths = lengths[ids > 0].to(torch.int32)
     cu = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
     if lengths.numel() == 0:

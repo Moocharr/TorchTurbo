@@ -148,8 +148,13 @@ def test_dispatcher_plugins_reach_model_calls(config, npu_dispatcher):
 
 
 @pytest.mark.parametrize("limit", [0.0, 10.0])
-@pytest.mark.parametrize("fused", [False, True])
-def test_routed_activation_uses_fp32_and_skips_empty_kernel(config, monkeypatch, npu_dispatcher, limit, fused):
+@pytest.mark.parametrize("overrides,fused", [
+    ({}, True),
+    ({"swiglu": "torch_swiglu"}, False),
+    ({"gated_activation": "torch_gated_activation"}, False),
+    ({"gated_activation": "torch_gated_activation", "swiglu": "test::swiglu"}, False),
+])
+def test_routed_activation_uses_fp32_and_skips_empty_kernel(config, monkeypatch, npu_dispatcher, limit, overrides, fused):
     calls = []
 
     def swiglu(x):
@@ -159,7 +164,7 @@ def test_routed_activation_uses_fp32_and_skips_empty_kernel(config, monkeypatch,
 
     monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(dist, "get_rank", lambda group: 0)
-    dispatcher = npu_dispatcher({"swiglu": swiglu}, {} if fused else {"swiglu": "torch_swiglu"})
+    dispatcher = npu_dispatcher({"swiglu": swiglu}, overrides)
     gated_activation = dispatcher.gated_activation
 
     def gated(x, **kwargs):
@@ -174,6 +179,8 @@ def test_routed_activation_uses_fp32_and_skips_empty_kernel(config, monkeypatch,
         layer = model.layers[0]
         layer.ffn = replace_moe(layer.ffn, config, {"ep_size": 1, "ep_group": None})
         model.on_parallelized({"sp": {"sp_size": 1}})
+    if "gated_activation" in overrides:
+        assert layer.ffn.shared_experts._activate.__func__ is npu._fused_shared_activation
     experts = layer.ffn.experts
     assert type(experts) is GroupedMLP
     for count in (2, 0):
