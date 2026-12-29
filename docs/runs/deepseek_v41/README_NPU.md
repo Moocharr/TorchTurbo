@@ -329,22 +329,27 @@ The startup check reports a missing dependency to all ranks. The
 `sli_kl_loss` provider builds its own metadata. Remove the former
 `sli_kl_loss_grad_metadata` override from custom configurations.
 
-Indexer KL uses the main CE labels after the next-token shift, packed sample
-boundary masking and SP slicing. The model selects the non-ignored rows once
-per forward and divides the KL sum by the CE normalizer. Swift token weights
-(`loss_scale`) apply only to CE. The detached
-target is computed in batches of up to 32 selected rows. Each batch writes
-directly to its original positions in a preallocated target tensor and
-releases its temporary KV and logit tensors before the next batch. This preserves the full causal layout
-for the fused KL kernel and gives ignored rows zero target mass.
+For Swift + Megatron parity, set the same positive KL coefficient and use
+`dsa_indexer_use_sparse_loss=true` and `calculate_per_token_loss=true`.
+The A3 kernel compares distributions on the selected TopK keys only.
+Every valid input query participates, including prompts and the final token
+of each packed sample. Padding and queries without a visible compressed
+block contribute zero. Each Full or Reindex layer computes its own detached
+teacher in chunks of 32 rows. Each head includes the window and sink in its
+softmax. The compressed probabilities are then summed across heads and
+L1-normalized over selected keys. Reuse layers add no loss.
 
-For each query, let `p` be the detached attention probabilities of the
-selected compressed blocks and `Z = sum(p)`. The window and sink also
-receive attention, so `Z` can be less than one. The reported loss sums
-`Z * KL(p / Z || prediction)`, matching the CANN gradient. A query with
-zero mass contributes zero. KL moves invalid slots to the end in bounded
-chunks, keeping each target paired with its original slot. With TopK 512
-the temporary int64 permutation uses at most 8 MiB per rank.
+The reported training loss is CE. The same AutoScaler used by DeepSeek V4
+injects Indexer gradients during backward. Their global scale is
+`indexer_kl_loss_coeff / max(1, global_supervised_tokens)` over the entire
+optimizer step. Swift token weights (`loss_scale`) affect only CE.
+Both launchers set `average_tokens_across_devices=true`. They pass the
+trainer's `num_items_in_batch` including all microbatches and SP replicas.
+For a standalone Engine, call
+`torchturbo.models.deepseek_v41.model.bind_indexer_step_tokens(engine)`
+once before training and pass the same step count to every `compute_loss`
+call. The model removes SP duplication and compensates for FSDP averaging
+and the AutoScaler's microbatch factor.
 
 Local pytest checks cover the Indexer KL math and startup failure propagation
 with CPU/Gloo. The separate four-rank Engine/LLaMA-Factory driver,

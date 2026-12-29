@@ -26,6 +26,7 @@ from ...runtime import TurboDevice, get_device_runtime
 from ..base import TurboModel
 from ..modules.attention.ulysses import bind_model_sp_inputs
 from ..modules.cpu_resident import CPUResidentParameter, NodeSharedCPUResidentParameter
+from ..modules.moe.moe_utils import MoEAuxLossAutoScaler
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from . import attention
@@ -38,10 +39,38 @@ from .packed_metadata import prepare_metadata
 from .parallel_plan import get_parallel_plan
 
 if TYPE_CHECKING:
+    from ...engine import TorchTurboEngine
     from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 
 
 logger = get_logger(__name__)
+
+
+def bind_indexer_step_tokens(engine: TorchTurboEngine) -> None:
+    """Forward the trainer's step token count only on this engine's V4.1 SFT calls."""
+    backend = engine.backend
+    compute_loss = backend.compute_loss
+    if getattr(compute_loss, "_v41_step_tokens", False):
+        return
+
+    @wraps(compute_loss)
+    def with_step_tokens(model, inputs, return_outputs=False, **kwargs):
+        tokens = kwargs.get("num_items_in_batch")
+        if (
+            tokens is not None and isinstance(model, TurboDeepseekV41ForCausalLM)
+            and model.training and model.config.text_config.indexer_kl_loss_coeff
+        ):
+            # HF counts each batch once per SP replica. Megatron clamps the global
+            # denominator to one even for a step with no supervised labels.
+            sp = model.sequence_parallel.size if model.sequence_parallel is not None else 1
+            tokens = tokens.clamp_min(sp) if torch.is_tensor(tokens) else max(tokens, sp)
+            kwargs["num_items_in_batch"] = tokens
+            inputs = {**inputs, "indexer_step_tokens": tokens // sp}
+        return compute_loss(model, inputs, return_outputs, **kwargs)
+
+    with_step_tokens._v41_step_tokens = True
+    backend.compute_loss = with_step_tokens
+
 
 def _validate_sft_config(text: DeepseekV41TextConfig, engine_config: EngineConfig) -> None:
     # TODO: Support MTP/DSpark training, resume and HF export together.
@@ -150,8 +179,6 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         self.sequence_parallel: SequenceParallelContext | None = None
         self._sp_hooks: list[RemovableHandle] = []
         self._indexer_kl_sum: Callable[..., torch.Tensor] | None = None
-        if config.text_config.indexer_kl_loss_coeff:
-            self.on_lm_loss = self._add_indexer_kl
         self._npu_patch_targets = frozenset(vars(config).get("_npu_patch_targets", ()))
         if config.text_config.engram_host_offload:
             self._prepare_engram_inputs = MethodType(prefetch_host_engram, self)
@@ -206,6 +233,14 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                 else:
                     config._npu_patch_targets = previous
                 cls._restore_config_dtype(config.text_config, state)
+
+        if text.indexer_kl_loss_coeff:
+            from ...adapters.msswift.engine_registry import get_engine_or_none
+            from ...registry import get_adapter
+
+            for engine in (get_engine_or_none(), getattr(get_adapter("llamafactory_v0"), "engine", None)):
+                if engine is not None and engine.config is engine_config:
+                    bind_indexer_step_tokens(engine)
 
     @classmethod
     def get_default_parallel_plan(cls, **kwargs: Any) -> FSDPParallelPlan:
@@ -278,7 +313,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                 attn.compressor.forward = MethodType(attention.compress_csa2, attn.compressor)
 
     @wraps(DeepseekV41ForCausalLM.forward)
-    def forward(self, *args: Any, loss_mask: torch.Tensor | None = None, **kwargs: Any) -> Any:
+    def forward(self, *args: Any, indexer_step_tokens: int | torch.Tensor | None = None, **kwargs: Any) -> Any:
         coeff = self.config.text_config.indexer_kl_loss_coeff
         if not self.training or not coeff:
             return super().forward(*args, **kwargs)
@@ -286,25 +321,26 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         return_dict = kwargs.get("return_dict")
         if return_dict is None:
             return_dict = self.config.return_dict
-        if self._indexer_kl_sum is None or loss_mask is None or not return_dict:
-            raise ValueError("Indexer KL training requires the packed Engine SFT input and dict output.")
+        if self._indexer_kl_sum is None or not return_dict:
+            raise ValueError("Indexer KL training requires packed Engine SFT inputs and dict output.")
+        if indexer_step_tokens is None:
+            raise ValueError(
+                "Indexer KL requires the step-wide num_items_in_batch. "
+                "For a standalone Engine, call bind_indexer_step_tokens(engine) before training."
+            )
 
-        # Reuse local query indices across all Indexers and checkpoint replay.
-        rows = loss_mask[0].nonzero(as_tuple=True)[0]
-        loss_fn = partial(indexer_attention_loss, supervised_rows=rows, kl_sum=self._indexer_kl_sum)
+        loss_fn = partial(indexer_attention_loss, kl_sum=self._indexer_kl_sum)
         outputs = super().forward(*args, attention_loss=loss_fn, **kwargs)
-        numerator = outputs.auxiliary_loss_sum * coeff
-        if self.sequence_parallel is not None:
-            numerator = self.sequence_parallel.reduce_loss(numerator)
-        outputs.auxiliary_loss_sum = numerator
-        return outputs
-
-    @staticmethod
-    def _add_indexer_kl(loss: torch.Tensor, outputs: Any, normalizer: float | torch.Tensor) -> torch.Tensor:
-        # ModelOutput does not remove the mapping entry on assignment to None.
+        # Setting the attribute to None does not remove the ModelOutput mapping entry.
         numerator = OrderedDict.pop(outputs, "auxiliary_loss_sum")
         outputs.auxiliary_loss_sum = None
-        return loss + numerator / normalizer
+        # Undo FSDP averaging and the AutoScaler's 1/GA. The denominator
+        # already covers every replica and microbatch in the optimizer step.
+        world = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        scale = coeff * world / indexer_step_tokens / MoEAuxLossAutoScaler.loss_scale
+        # With chunked CE, logits holds the hidden states returned by the bypassed head.
+        outputs.logits = MoEAuxLossAutoScaler.apply(outputs.logits, numerator * scale)
+        return outputs
 
     def _freeze_fixed_parameters(self) -> None:
         text = self.config.text_config

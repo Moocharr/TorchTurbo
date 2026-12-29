@@ -27,7 +27,7 @@ def packed_batch(tail=False):
     }
 
 
-def test_packed_kl_supervision_comes_from_loss_runtime(config):
+def test_packed_kl_does_not_request_ce_mask_or_loss_hook(config):
     config.text_config.indexer_kl_loss_coeff = 0.25
     model = TurboDeepseekV41ForCausalLM(config).eval()
     batch = packed_batch()
@@ -37,7 +37,7 @@ def test_packed_kl_supervision_comes_from_loss_runtime(config):
         outputs = model(**model.on_prepare_inputs(batch))
     assert outputs.auxiliary_loss_sum is None
     model.train()
-    assert callable(model.on_lm_loss)
+    assert not hasattr(model, "on_lm_loss")
     assert "loss_mask" not in model.on_prepare_inputs(dict(batch, labels=labels))
 
 

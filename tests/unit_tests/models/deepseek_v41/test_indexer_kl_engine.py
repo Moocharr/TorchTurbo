@@ -15,6 +15,7 @@ from torch.distributed.tensor import DTensor
 from torchturbo.engine import TorchTurboEngine
 from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig, LossChunkConfig, OpsConfig
 from torchturbo.models.deepseek_v41 import DeepseekV41Config
+from torchturbo.models.deepseek_v41.model import bind_indexer_step_tokens
 from torchturbo.ops import OpPolicy
 from torchturbo.parallel import FSDPParallelPlan
 
@@ -79,6 +80,8 @@ def exercise(root: Path, case: str, device: torch.device) -> None:
         use_deterministic_algorithms=True,
     ))
     model = engine.prepare_model(str(source), init_kwargs={"config": config})
+    if coeff:
+        bind_indexer_step_tokens(engine)
     model.train()
     optimizer = engine.prepare_optimizer(torch.optim.SGD, lr=0.01, weight_decay=0.0)
     parameters = dict(model.named_parameters())
@@ -116,7 +119,7 @@ def exercise(root: Path, case: str, device: torch.device) -> None:
     token_count = int(count)
     head = model.get_lm_head()
     assert head.weight.dtype == torch.float32
-    projections, denominators, kl_sums = [], [], []
+    projections, denominators = [], []
     linear = torch.nn.functional.linear
     prepare = engine.backend._prepare_loss_labels
 
@@ -132,36 +135,22 @@ def exercise(root: Path, case: str, device: torch.device) -> None:
         denominators.append(float(result[1][0]))
         return result
 
-    def record_kl(module, inputs, output):
-        if coeff:
-            kl_sums.append(output.auxiliary_loss_sum.detach())
-
     output_logits = []
-    main_losses, auxiliary_losses = [], []
+    main_losses = []
     for batch in batches:
         with (
             patch("torch.nn.functional.linear", observe),
             patch.object(engine.backend, "_prepare_loss_labels", labels),
-            model.register_forward_hook(record_kl),
         ):
             loss, output = TorchTurboTrainerBase._compute_causal_lm_loss(
                 adapter, model, batch, return_outputs=True, num_items_in_batch=token_count,
             )
         assert output.main_loss.dtype == torch.float32
         assert denominators[-1] == sum(supervised)
-        if coeff:
-            expected_loss = output.main_loss + kl_sums[-1] / sum(supervised)
-            torch.testing.assert_close(loss.detach(), expected_loss, atol=0, rtol=0)
-        auxiliary = loss.detach() - output.main_loss
-        if coeff:
-            assert torch.isfinite(auxiliary)
-            assert getattr(output, "auxiliary_loss_sum", None) is None
-            assert "auxiliary_loss_sum" not in output
-        else:
-            torch.testing.assert_close(auxiliary, torch.zeros_like(auxiliary), rtol=0, atol=0)
+        torch.testing.assert_close(loss.detach(), output.main_loss, atol=0, rtol=0)
+        assert "auxiliary_loss_sum" not in output
         loss.backward()
         main_losses.append(output.main_loss)
-        auxiliary_losses.append(auxiliary)
         if not chunked:
             logits = output.logits.detach().contiguous()
             if sp > 1:
@@ -186,15 +175,14 @@ def exercise(root: Path, case: str, device: torch.device) -> None:
         ]
     optimizer.step()
     updates = {name: full_cpu(p) - before[name] for name, p in observed.items()}
-    main_loss, auxiliary_loss = sum(main_losses), sum(auxiliary_losses)
+    main_loss = sum(main_losses)
     if sp > 1:
-        for value in (main_loss, auxiliary_loss):
-            dist.all_reduce(value, group=engine.get_sp_info()["sp_group"])
-            value.div_(sp)
+        dist.all_reduce(main_loss, group=engine.get_sp_info()["sp_group"])
+        main_loss.div_(sp)
     torch.save({
         "projections": projections, "denominators": denominators, "global_with_sp": token_count,
-        "global_tokens": token_count // sp, "kl_sums": [v.cpu() for v in kl_sums],
-        "rank": rank, "main": main_loss.cpu(), "aux": auxiliary_loss.cpu(),
+        "global_tokens": token_count // sp,
+        "rank": rank, "main": main_loss.cpu(),
         "logits": torch.cat(output_logits, dim=1) if output_logits else None,
         "gradients": gradients, "updates": updates, "supervised": supervised,
     }, root / f"{case}-rank{rank}.pt")
@@ -211,6 +199,14 @@ def compare(root: Path, world_size: int) -> None:
                 assert any(
                     torch.count_nonzero(delta) for name, delta in row["updates"].items() if ".indexer." in name
                 ), (case, rank, "No Indexer update")
+        # A changed CE mask affects only the global divisor for Indexer gradients.
+        for name, grad in rows["split"]["gradients"].items():
+            if ".indexer." in name:
+                torch.testing.assert_close(
+                    grad * rows["split"]["global_tokens"],
+                    rows["ignored"]["gradients"][name] * rows["ignored"]["global_tokens"],
+                    atol=1e-5, rtol=0.03,
+                )
         for first, second in (("native", "off"), ("on", "off"), ("on", "split"),
                               ("on", "chunked"), ("split", "chunked"), ("ignored", "ignored_chunked"),
                               ("on", "sp2"), ("on", "sp4"),
@@ -220,8 +216,6 @@ def compare(root: Path, world_size: int) -> None:
             pairs = {"main": (actual["main"], expected["main"], 3e-3)}
             if actual["logits"] is not None:
                 pairs["logits"] = (actual["logits"], expected["logits"], 1e-2)
-            if second not in ("native", "off"):
-                pairs["aux"] = (actual["aux"], expected["aux"], 1e-6)
             for kind, atol in (("gradients", 5e-3), ("updates", 5e-5)):
                 names = expected[kind].keys()
                 if (first, second) == ("on", "off"):
@@ -233,8 +227,6 @@ def compare(root: Path, world_size: int) -> None:
                 try:
                     if first == "on" and second == "off":
                         torch.testing.assert_close(value, ref, atol=0, rtol=0)
-                    elif name == "aux":
-                        torch.testing.assert_close(value, ref, atol=atol, rtol=0.03)
                     else:
                         torch.testing.assert_close(value, ref, atol=atol, rtol=0.1)
                 except AssertionError as exc:

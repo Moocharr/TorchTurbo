@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 import torch
 from torch.distributed import ProcessGroup
-from torch.distributed.nn.functional import all_reduce
 
 from ...ops import ops
 from ..modules.attention.ulysses import (
@@ -40,9 +39,6 @@ class SequenceParallelContext:
 
     def gather(self, rows: torch.Tensor) -> torch.Tensor:
         return all_gather_sp_with_grad_reduce(rows, dim=1, sp_group=self.group, sp_size=self.size)
-
-    def reduce_loss(self, loss: torch.Tensor) -> torch.Tensor:
-        return all_reduce(loss, group=self.group)
 
     def slice_embedding_input(self, module, args):
         return (slice_input_tensor(args[0], dim=1, group=self.group, rank=self.rank),)
@@ -324,17 +320,16 @@ def compressed_attention_target(
     compressed_slots: torch.Tensor,
     sinks: torch.Tensor,
     scale: float,
-    supervised_rows: torch.Tensor,
     *,
     window_offset: int = 0,
     block_offset: int = 0,
 ) -> torch.Tensor:
-    """Compute supervised targets while retaining the full causal query layout for KL."""
+    """Build detached, per-query CSA2 teacher distributions in bounded chunks."""
 
-    def block_target(rows: slice | torch.Tensor) -> torch.Tensor:
+    def block_target(rows: slice) -> torch.Tensor:
         q = query[:, rows].float()
         picks = compressed_slots[:, rows]
-        # Rebase just the selected rows. Negative slots stay masked in _target_logits.
+        # Negative slots stay masked after rebasing the compact KV buffers.
         window = window_slots[:, rows]
         if window_offset:
             window = window - window_offset
@@ -344,19 +339,16 @@ def compressed_attention_target(
         compressed_logits = _target_logits(q, compressed, picks, scale)
         sink = sinks.float().view(1, 1, -1, 1).expand(q.size(0), q.size(1), -1, -1)
         joint = torch.cat((window_logits, sink, compressed_logits), dim=-1).softmax(-1)
-        return joint[..., -picks.size(-1):].mean(dim=2)
+        # Include SWA and sink in each head before normalizing across compressed keys.
+        target = joint[..., -picks.size(-1):].sum(dim=2)
+        return target / target.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(target.dtype).tiny)
 
     # Release the gathered KV and logits before starting the next block.
     block_size = 32
     targets = query.new_empty(compressed_slots.shape, dtype=torch.float32)
-    if supervised_rows.numel() == query.size(1):
-        for start in range(0, query.size(1), block_size):
-            rows = slice(start, start + block_size)
-            targets[:, rows] = block_target(rows)
-    else:
-        targets.zero_()
-        for rows in supervised_rows.split(block_size):
-            targets.index_copy_(1, rows, block_target(rows))
+    for start in range(0, query.size(1), block_size):
+        rows = slice(start, start + block_size)
+        targets[:, rows] = block_target(rows)
     return targets
 
 
@@ -364,12 +356,11 @@ def indexer_attention_loss(
     attention: DeepseekV41Attention,
     inputs: AttentionLossInputs,
     *,
-    supervised_rows: torch.Tensor,
     kl_sum: Callable[..., torch.Tensor],
 ) -> torch.Tensor:
     """Compute the local loss contribution without backpropagating into the backbone."""
     if (
-        supervised_rows.numel() == 0 or inputs.index_key is None or inputs.compressed is None
+        inputs.index_key is None or inputs.compressed is None
         or inputs.selected is None or inputs.selected.size(-1) == 0
     ):
         # Keep zero gradients for FSDP even when only other shards contribute.
@@ -384,7 +375,7 @@ def indexer_attention_loss(
     layout = inputs.metadata.indexer_layout(inputs.query.size(1), attention.compress_ratio)
     target = compressed_attention_target(
         inputs.query, inputs.original, inputs.compressed, window_slots, inputs.selected,
-        attention.attn_sink, attention.inner_attention_ops.softmax_scale, supervised_rows,
+        attention.attn_sink, attention.inner_attention_ops.softmax_scale,
         window_offset=inputs.metadata.window_offset(inputs.original.size(1), inputs.query.size(1)),
         block_offset=layout.storage_offset(inputs.compressed.size(1)),
     )

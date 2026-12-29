@@ -1,5 +1,7 @@
 """Check Indexer KL supervision, configuration and attention targets."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -9,8 +11,15 @@ from torchturbo.models.deepseek_v41.attention import compressed_attention_target
 from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import (
     DeepseekV41TextConfig,
 )
-from torchturbo.models.deepseek_v41.model import TurboDeepseekV41ForCausalLM
-from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from torchturbo.models.deepseek_v41.model import (
+    TurboDeepseekV41ForCausalLM,
+    bind_indexer_step_tokens,
+)
+from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import (
+    DeepseekV41CausalLMOutputWithPast,
+    DeepseekV41ForCausalLM,
+)
+from torchturbo.models.modules.moe.moe_utils import MoEAuxLossAutoScaler
 
 
 @pytest.mark.parametrize("value", [-0.25, float("nan"), float("inf"), True, "0.25"])
@@ -58,18 +67,61 @@ def test_reindex_requires_an_indexer_key_from_the_current_kv_source(config, coef
         DeepseekV41ForCausalLM(config)
 
 
-@pytest.mark.parametrize("stride", [1, 2])
-def test_model_attention_target_matches_joint_denominator(stride):
-    query = torch.zeros(1, 69, 2, 8, dtype=torch.bfloat16, requires_grad=True)
-    original = torch.zeros(1, 2, 8)
-    compressed = torch.zeros(1, 2, 8)
+def test_attention_target_normalizes_across_compressed_keys_after_combining_heads():
+    torch.manual_seed(222)
+    query = torch.randn(1, 69, 2, 8, dtype=torch.bfloat16, requires_grad=True)
+    original = torch.randn(1, 2, 8)
+    compressed = torch.randn(1, 2, 8)
+    sinks = torch.tensor([-2.0, 1.0])
     window = torch.zeros(1, 69, 1, dtype=torch.long)
     selected = torch.tensor([[[0, 1]]]).repeat(1, 69, 1)
-    window[:, 32] = selected[:, 32] = -1
-    rows = torch.arange(0, 69, stride)
-    result = compressed_attention_target(query, original, compressed, window, selected, torch.zeros(2), 1.0, rows)
-    expected = torch.zeros(1, 69, 2)
-    expected[:, ::stride] = 0.25
-    expected[:, 32] = 0
-    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    selected[:, 32] = -1
+    selected[:, 64, 1] = -1
+    result = compressed_attention_target(query, original, compressed, window, selected, sinks, 1.0)
+    # Megatron CSA2 computes a window-plus-sink logsumexp for each head.
+    with torch.no_grad():
+        logits = query.float() @ compressed.transpose(-1, -2)
+        logits.masked_fill_(selected.unsqueeze(2) < 0, -torch.inf)
+        lse = torch.logaddexp(query.float() @ original[0, 0], sinks)
+        mass = torch.logaddexp(lse, logits.logsumexp(dim=-1))
+        expected = (logits - mass.unsqueeze(-1)).exp().sum(dim=2)
+        expected /= expected.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    torch.testing.assert_close(result, expected)
     assert not result.requires_grad
+    assert not result[:, 32].any()
+    torch.testing.assert_close(result[0, 64], torch.tensor([1.0, 0.0]))
+
+
+@pytest.mark.parametrize("sp", [1, 2, 4])
+@pytest.mark.parametrize("supervised", [(0, 3, 8), (0, 0, 0)])
+def test_indexer_autoscaler_applies_step_denominator_once(config, monkeypatch, sp, supervised):
+    config.text_config.indexer_kl_loss_coeff = 0.25
+    model = TurboDeepseekV41ForCausalLM(config).train()
+    model._indexer_kl_sum = torch.sum
+    model.sequence_parallel = SimpleNamespace(size=sp)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "loss_scale", 1 / 3)
+
+    # Inject local sums for three unequal microbatches, including a prompt-only one.
+    def forward(self, *, logits, local_kl, **kwargs):
+        return DeepseekV41CausalLMOutputWithPast(logits=logits, auxiliary_loss_sum=local_kl)
+
+    def compute_loss(model, inputs, return_outputs=False, **kwargs):
+        assert kwargs["num_items_in_batch"] == max(sum(supervised), 1) * sp
+        return model(**inputs).logits.sum()
+
+    monkeypatch.setattr(DeepseekV41ForCausalLM, "forward", forward)
+    engine = SimpleNamespace(backend=SimpleNamespace(compute_loss=compute_loss))
+    bind_indexer_step_tokens(engine)
+    bind_indexer_step_tokens(engine)
+    indexer = torch.tensor(2.0, requires_grad=True)
+    main = torch.tensor(5.0, requires_grad=True)
+    for rows, num_labels in zip((5, 6, 9), supervised, strict=True):
+        inputs = {"logits": main * num_labels, "local_kl": indexer * rows}
+        loss = engine.backend.compute_loss(model, inputs, num_items_in_batch=torch.tensor(sum(supervised) * sp))
+        assert loss.item() == 5.0 * num_labels
+        loss.backward()
+    assert main.grad.item() == sum(supervised)
+    # FSDP averages the local contributions across the world.
+    torch.testing.assert_close(indexer.grad / 4, torch.tensor(0.25 * (5 + 6 + 9) / max(1, sum(supervised))))

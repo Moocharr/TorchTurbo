@@ -1787,18 +1787,10 @@ class FSDP2Backend(BaseBackend):
         sp_group = self.get_sp_info()["sp_group"]
         sp_rank = self.get_sp_info()["sp_rank"]
 
-        # A model that extends the LM objective needs the local CE mask during
-        # forward. Shift on the global padded row first, then reuse the targets.
-        loss_hook = getattr(model, "on_lm_loss", None) if model.training else None
-        prepared_targets = None
-        if loss_hook is not None:
-            prepared_targets = self._prepare_loss_labels(
-                [labels], labels, sp_size=sp_size, sp_group=sp_group, sp_rank=sp_rank,
-                num_items_in_batch=num_items_in_batch, cu_seq_lens=inputs.get("cu_seq_lens_q"),
-                loss_scale=loss_scale,
-            )
-            shifted_labels, normalizers, _ = prepared_targets
-            inputs["loss_mask"] = shifted_labels[0].ne(-100)
+        # assert num_items_in_batch is not None, "'num_items_in_batch' should not be None"
+
+        # # Repeated calculation in SP group
+        # num_items_in_batch = num_items_in_batch // sp_size
 
         use_chunked_loss = self.config.loss_chunk.enabled and model.training
         mtp_loss_scaling_factor = self.config.mtp.loss_scaling_factor
@@ -1821,10 +1813,7 @@ class FSDP2Backend(BaseBackend):
             num_items_in_batch=num_items_in_batch,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
             loss_scale=loss_scale,
-            prepared_targets=prepared_targets,
         )
-        if loss_hook is not None:
-            total_loss = loss_hook(total_loss, outputs, normalizers[0])
         if dspark_loss_fn is not None:
             outputs.dspark_loss_fn = None
             if self.config.dspark.loss_scaling_factor == 0.0:
@@ -1996,33 +1985,22 @@ class FSDP2Backend(BaseBackend):
         mtp_loss_scaling_factor: float,
         cu_seq_lens: torch.Tensor | None = None,
         loss_scale: torch.Tensor | None = None,
-        prepared_targets: tuple[
-            list[torch.Tensor], list[float | torch.Tensor], list[torch.Tensor] | None,
-        ] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Compute the total and per-stream LM losses with sequence parallelism."""
         if chunk_hidden_states is not None:
-            predictions = chunk_hidden_states
-        else:
-            main_logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
-            if main_logits is None:
-                raise RuntimeError("model forward returned no logits on the regular CE path")
-            predictions = [main_logits]
-            mtp_logits = getattr(outputs, "mtp_logits", None)
-            if self.config.mtp.enabled and mtp_logits:
-                predictions.extend(mtp_logits)
+            hidden_states = chunk_hidden_states
 
-        if prepared_targets is None or len(predictions) > 1:
-            prepared_targets = self._prepare_loss_labels(
-                predictions, labels, sp_size=sp_size, sp_group=sp_group, sp_rank=sp_rank,
-                num_items_in_batch=num_items_in_batch, cu_seq_lens=cu_seq_lens,
+            shifted_labels, normalizers, shifted_loss_scale = self._prepare_loss_labels(
+                hidden_states,
+                labels,
+                sp_size=sp_size,
+                sp_group=sp_group,
+                sp_rank=sp_rank,
+                num_items_in_batch=num_items_in_batch,
+                cu_seq_lens=cu_seq_lens,
                 loss_scale=loss_scale,
             )
-        shifted_labels, normalizers, shifted_loss_scale = prepared_targets
-        loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(predictions) - 1)
-
-        if chunk_hidden_states is not None:
-            hidden_states = chunk_hidden_states
+            loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(hidden_states) - 1)
             (
                 lm_head_weight,
                 hidden_states[0],
@@ -2044,8 +2022,29 @@ class FSDP2Backend(BaseBackend):
             # cannot trigger FSDP's callbacks (for example, head-only training).
             total_loss = total_loss + loss_anchor.to(total_loss.dtype)
         else:
+            main_logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+            if main_logits is None:
+                raise RuntimeError(
+                    "model forward returned no logits on the regular CE path"
+                )
+            logits = [main_logits]
+            mtp_logits = getattr(outputs, "mtp_logits", None)
+            if self.config.mtp.enabled and mtp_logits:
+                logits.extend(mtp_logits)
+
+            shifted_labels, normalizers, shifted_loss_scale = self._prepare_loss_labels(
+                logits,
+                labels,
+                sp_size=sp_size,
+                sp_group=sp_group,
+                sp_rank=sp_rank,
+                num_items_in_batch=num_items_in_batch,
+                cu_seq_lens=cu_seq_lens,
+                loss_scale=loss_scale,
+            )
+            loss_scaling_factors = [1.0] + [mtp_loss_scaling_factor] * (len(logits) - 1)
             total_loss, component_losses = logits_loss(
-                predictions,
+                logits,
                 shifted_labels,
                 normalizers=normalizers,
                 loss_scaling_factors=loss_scaling_factors,
