@@ -57,6 +57,7 @@ class SparseFlashMla(torch.autograd.Function):
         cmp_residual_kv,
         ori_win_left,
         ori_win_right,
+        max_seqlens,
     ):
         ops = _load_ops()
         has_cmp = cmp_kv is not None
@@ -74,10 +75,16 @@ class SparseFlashMla(torch.autograd.Function):
             "layout_q": "TND",
             "layout_kv": "TND",
         }
+        if max_seqlens is None:
+            max_seqlens = (
+                _max_seqlen(cu_seq_lens_q),
+                _max_seqlen(cu_seq_lens_ori_kv),
+                _max_seqlen(cu_seq_lens_cmp_kv) if has_cmp else 0,
+            )
         meta_only = {
-            "max_seqlen_q": _max_seqlen(cu_seq_lens_q),
-            "max_seqlen_ori_kv": _max_seqlen(cu_seq_lens_ori_kv),
-            "max_seqlen_cmp_kv": _max_seqlen(cu_seq_lens_cmp_kv) if has_cmp else 0,
+            "max_seqlen_q": max_seqlens[0],
+            "max_seqlen_ori_kv": max_seqlens[1],
+            "max_seqlen_cmp_kv": max_seqlens[2] if has_cmp else 0,
             "ori_topk": 0,
             "cmp_topk": cmp_sparse_indices.size(-1)
             if cmp_sparse_indices is not None
@@ -177,6 +184,7 @@ class SparseFlashMla(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -195,6 +203,7 @@ def _run_sparse_flash_mla(
     cu_seq_lens_q: torch.Tensor | None = None,
     cu_seq_lens_ori_kv: torch.Tensor | None = None,
     cu_seq_lens_cmp_kv: torch.Tensor | None = None,
+    max_seqlens: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
     """Run the CANN TND sparse_flash_mla op with autograd."""
     query = query.contiguous()
@@ -218,6 +227,7 @@ def _run_sparse_flash_mla(
         cmp_residual_kv,
         ori_win_left,
         ori_win_right,
+        max_seqlens,
     )
 
 
@@ -248,6 +258,7 @@ class NpuSparseFlashMla(OpImpl):
         cu_seq_lens_q: torch.Tensor | None = None,
         cu_seq_lens_ori_kv: torch.Tensor | None = None,
         cu_seq_lens_cmp_kv: torch.Tensor | None = None,
+        max_seqlens: tuple[int, int, int] | None = None,
     ) -> torch.Tensor:
         return _run_sparse_flash_mla(
             query,
@@ -263,4 +274,5 @@ class NpuSparseFlashMla(OpImpl):
             cu_seq_lens_q=cu_seq_lens_q,
             cu_seq_lens_ori_kv=cu_seq_lens_ori_kv,
             cu_seq_lens_cmp_kv=cu_seq_lens_cmp_kv,
+            max_seqlens=max_seqlens,
         )

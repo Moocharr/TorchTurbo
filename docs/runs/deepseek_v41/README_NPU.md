@@ -298,7 +298,10 @@ BF16 even with fused pooling. Candidate generation and selection share a
 packed layout and switch together. Incompatible explicit overrides fail
 at startup, including a Compressor override with the disable flag set.
 SP greater than one requires fused sparse MLA. The packed attention adapter
-installs the implicit sliding window and MLA forward together.
+installs the implicit sliding window and MLA forward together. The dispatcher
+passes precomputed `max_seqlens` to the built-in provider and to plugins that
+accept this keyword or arbitrary keyword arguments. For standard `nn.Module`
+plugins, it checks the `forward` signature and calls the module so hooks still run.
 
 On this path, ratio-1 KV sources project and normalize local tokens before
 gathering the narrower vectors. Ranks trim alignment padding after the

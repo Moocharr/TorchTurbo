@@ -152,6 +152,35 @@ def test_sparse_bindings(config, monkeypatch, npu_dispatcher, case):
     assert (attn.indexer._select_blocks.__func__ is attention.select_indexer_blocks) == (case != "no_indexer")
 
 
+@pytest.mark.parametrize("as_module", [False, True])
+def test_standalone_mla_installs_window_and_inner_with_legacy_plugin(config, npu_dispatcher, as_module):
+    calls = []
+
+    def legacy(q, kv, *args, cu_seq_lens_q, cu_seq_lens_ori_kv, cu_seq_lens_cmp_kv):
+        assert cu_seq_lens_q.tolist() == cu_seq_lens_ori_kv.tolist() == [0, 3]
+        assert cu_seq_lens_cmp_kv is None
+        calls.append(q.shape)
+        return q + kv
+
+    module = torch.nn.Module()
+    module.forward = legacy
+    hook = Mock(return_value=None)
+    module.register_forward_hook(hook)
+    npu_dispatcher({"sparse_flash_mla": module if as_module else legacy})
+    text = config.text_config
+    text.head_dim, text.sliding_window = 512, 128
+    text.num_hidden_layers, text.compress_ratios = 1, [0]
+    text.kv_source_layer_ids, text.index_source_layer_ids = [], []
+    text.engram_layer_ids, text.engram_num_embeddings = [], []
+    model = TurboDeepseekV41ForCausalLM._from_config(config)
+    model._bind_packed_attention({"sparse_flash_mla"}, sp_group=None, sp_size=1, sp_rank=0)
+    output = model(input_ids=torch.tensor([[4, 5, 6]]), cu_seq_lens_q=torch.tensor([0, 3], dtype=torch.int32))
+    output.logits.sum().backward()
+    assert calls == [(3, text.num_attention_heads, text.head_dim)]
+    assert hook.call_count == int(as_module)
+    assert model.layers[0].attn.wkv.weight.grad.isfinite().all()
+
+
 def test_unpooled_compressor_gathers_projected_rows_before_trimming(config, npu_dispatcher, monkeypatch):
     text = config.text_config
     text.compress_ratios = [0, 1, 1]
@@ -304,6 +333,7 @@ def test_dispatcher_plugins_reach_model_calls(config, npu_dispatcher, kind, nati
     def mla(q, kv, *args, **kwargs):
         calls.append("sparse_flash_mla")
         assert kwargs["cu_seq_lens_q"].tolist() == [0, 2]
+        assert kwargs["max_seqlens"] == (2, 2, 0)
         return q + kv
 
     def pool(x, wkv, wgate, boundaries, num_blocks, head_dim):

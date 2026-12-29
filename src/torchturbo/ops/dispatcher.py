@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -34,6 +34,17 @@ class _Candidate:
     impl: OpImpl
     spec: OpSpec
     fallback: bool
+
+
+def _accepts_mla_length_hint(target: Callable[..., Any]) -> bool:
+    """Omit the optional hint for legacy plugins and opaque extension functions."""
+    if isinstance(target, torch.nn.Module) and type(target).__call__ is torch.nn.Module.__call__:
+        target = target.forward
+    try:
+        inspect.signature(target).bind_partial(max_seqlens=None)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 class OpDispatcher:
@@ -81,7 +92,14 @@ class OpDispatcher:
             tuple[str, str, str | None], _Candidate
         ] = {}
         self._unresolved_ops: dict[str, str] = {}
-        self._configure(plugin_specs if plugin_specs is not None else [])
+        plugins = plugin_specs if plugin_specs is not None else []
+        self._configure(plugins)
+        self._legacy_mla_plugins = {
+            binding.impl_name
+            for plugin in plugins
+            for binding in plugin.bindings
+            if binding.op_name == "sparse_flash_mla" and not _accepts_mla_length_hint(binding.target)
+        }
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -660,10 +678,14 @@ class OpDispatcher:
         cu_seq_lens_q=None,
         cu_seq_lens_ori_kv=None,
         cu_seq_lens_cmp_kv=None,
+        max_seqlens: tuple[int, int, int] | None = None,
         impl: str | None = None,
     ):
-        return self._dispatch(
-            "sparse_flash_mla",
+        """Optional max_seqlens are the per-sample maxima for Q, original KV and compressed KV."""
+        provider = self.get_impl("sparse_flash_mla", impl=impl)
+        if self._legacy_mla_plugins and provider.op_spec().impl_name in self._legacy_mla_plugins:
+            max_seqlens = None
+        return provider(
             query,
             ori_kv,
             cmp_kv,
@@ -677,7 +699,7 @@ class OpDispatcher:
             cu_seq_lens_q=cu_seq_lens_q,
             cu_seq_lens_ori_kv=cu_seq_lens_ori_kv,
             cu_seq_lens_cmp_kv=cu_seq_lens_cmp_kv,
-            impl=impl,
+            **({"max_seqlens": max_seqlens} if max_seqlens is not None else {}),
         )
 
     def lightning_indexer(self, *args, impl: str | None = None, **kwargs):

@@ -148,7 +148,8 @@ def test_sharded_indexer_uses_local_queries_and_visible_key_prefixes(monkeypatch
     assert picks.flatten().tolist() == [1, -1, -1, 2]
 
 
-def test_sparse_mla_provider_makes_backward_input_contiguous(vendor, monkeypatch):
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_sparse_mla_provider_makes_backward_input_contiguous(vendor, monkeypatch, precomputed):
     lengths = []
 
     def metadata(*args, **kwargs):
@@ -164,9 +165,12 @@ def test_sparse_mla_provider_makes_backward_input_contiguous(vendor, monkeypatch
     dispatcher = _dispatch(monkeypatch, "sparse_flash_mla")
     q = torch.randn(3, 2, 8, requires_grad=True)
     cu = torch.tensor([0, 1, 3], dtype=torch.int32)
+    if precomputed:
+        provider = importlib.import_module("torchturbo.ops.providers.npu.sparse_flash_mla")
+        monkeypatch.setattr(provider, "_max_seqlen", lambda *args: pytest.fail("unexpected length readback"))
     output = dispatcher.sparse_flash_mla(
         q, q[:, :1], None, None, None, torch.zeros(2), 1.0, 1, 127, 0,
-        cu_seq_lens_q=cu, cu_seq_lens_ori_kv=cu,
+        cu_seq_lens_q=cu, cu_seq_lens_ori_kv=cu, max_seqlens=(2, 2, 0) if precomputed else None,
     )
     grad = torch.randn(2, 3, 8).transpose(0, 1)
     torch.testing.assert_close(torch.autograd.grad(output, q, grad)[0], grad)

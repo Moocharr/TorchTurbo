@@ -71,9 +71,10 @@ def test_window_exchange_matches_global_kv_and_gradients(model, monkeypatch, wid
         gathered.append(output)
         return output
 
-    def swa(q, original, *_args, cu_seq_lens_q, cu_seq_lens_ori_kv, **_kwargs):
+    def swa(q, original, *_args, cu_seq_lens_q, cu_seq_lens_ori_kv, max_seqlens, **_kwargs):
         q_lengths = cu_seq_lens_q.diff().tolist()
         kv_lengths = cu_seq_lens_ori_kv.diff().tolist()
+        assert max_seqlens == (max(q_lengths), max(kv_lengths), 0)
         results = []
         for length, sample in zip(q_lengths, original.split(kv_lengths), strict=True):
             # The kernel aligns each query run with the right end of its own sample.
@@ -242,6 +243,7 @@ def test_irregular_tnd_chunks_reuse_global_prefix_storage(monkeypatch, config):
         @staticmethod
         def sparse_flash_mla(q, kv, *_args, **_kwargs):
             assert (_kwargs["ori_win_left"], _kwargs["ori_win_right"]) == (config.text_config.sliding_window - 1, 0)
+            assert _kwargs["max_seqlens"] == (1, kv.size(0), kv.size(0))
             calls.append((kv.size(0), kv.untyped_storage().data_ptr()))
             return q
 
@@ -268,6 +270,7 @@ def test_shared_topk_reuses_only_layout_across_layers(monkeypatch):
     class Observe:
         @staticmethod
         def sparse_flash_mla(q, kv, compressed, indices, *args, **kwargs):
+            assert kwargs["max_seqlens"] == (2, 2, 0 if compressed is None else 2)
             if compressed is None:
                 return q
             assert kv.data_ptr() == original_ptr and compressed.data_ptr() == compressed_ptr

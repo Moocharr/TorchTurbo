@@ -203,6 +203,7 @@ class SparseAttentionGroup(NamedTuple):
     query_cu: torch.Tensor
     original_cu: torch.Tensor
     compressed_cu: torch.Tensor | None
+    max_seqlens: tuple[int, int, int]
 
 
 class SparseAttentionLayout(NamedTuple):
@@ -295,6 +296,7 @@ def _pack_group(
         picks,
         cu.new_tensor([part.residual for part in parts]) if blocks else None,
         _cumulative(queries, cu), _cumulative(originals, cu), _cumulative(blocks, cu) if blocks else None,
+        (_max_length(queries), _max_length(originals), _max_length(blocks)),
     )
 
 

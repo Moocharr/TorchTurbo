@@ -176,6 +176,7 @@ def packed_sparse_attention(
             cu_seq_lens_q=group.query_cu,
             cu_seq_lens_ori_kv=group.original_cu,
             cu_seq_lens_cmp_kv=group.compressed_cu,
+            max_seqlens=group.max_seqlens,
         )
         if len(group.query_runs) == 1:
             outputs[group.query_runs[0].start] = result
