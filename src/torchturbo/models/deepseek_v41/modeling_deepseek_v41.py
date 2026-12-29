@@ -21,7 +21,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from . import packed_metadata as packed
 from .configuration_deepseek_v41 import DeepseekV41Config
-from .engram import DeepseekV41Engram, NgramHashState
+from .engram import DeepseekV41Engram, EngramRows, NgramHashState
 
 from ...utils.functools import cache
 
@@ -1335,7 +1335,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
     def _prepare_engram_inputs(
         self, input_ids: torch.Tensor, metadata: packed.PackedAttentionMetadata,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor | EngramRows, ...]:
         return self.engram_hash(input_ids, metadata.segment_ids).unbind(dim=2)
 
     def _decoder_inputs(self, embeddings, input_ids, attention_mask, position_ids, cu_seq_lens_q):
