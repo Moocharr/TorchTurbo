@@ -84,6 +84,7 @@ class _FSDPUnit:
     modules: list[nn.Module]
     mesh: Any
     reshard_after_forward: bool | None = None
+    cast_forward_inputs: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -674,6 +675,10 @@ class FSDP2Backend(BaseBackend):
                 target_fsdp_kwargs["reshard_after_forward"] = (
                     unit.reshard_after_forward
                 )
+            if mp_policy is not None and unit.cast_forward_inputs is not None:
+                target_fsdp_kwargs["mp_policy"] = replace(
+                    mp_policy, cast_forward_inputs=unit.cast_forward_inputs
+                )
             if mp_policy is not None and any(
                 module in expert_modules for module in unit.modules
             ):
@@ -1240,6 +1245,7 @@ class FSDP2Backend(BaseBackend):
             modules: nn.Module | list[nn.Module],
             mesh: Any,
             reshard_after_forward: bool | None = None,
+            cast_forward_inputs: bool | None = None,
         ) -> None:
             modules = modules if isinstance(modules, list) else [modules]
             unit_ids = {id(module) for module in modules}
@@ -1250,6 +1256,7 @@ class FSDP2Backend(BaseBackend):
                     modules=modules,
                     mesh=mesh,
                     reshard_after_forward=reshard_after_forward,
+                    cast_forward_inputs=cast_forward_inputs,
                 )
             )
             wrapped_modules.update(unit_ids)
@@ -1285,7 +1292,10 @@ class FSDP2Backend(BaseBackend):
             explicit_subtree_modules.update(
                 id(child) for child in submodule.modules()
             )
-            _add_unit(submodule, target_mesh)
+            _add_unit(
+                submodule, target_mesh,
+                cast_forward_inputs=spec.cast_forward_inputs,
+            )
 
         # Default policy: each ModuleList child is a world-mesh FSDP unit.
         # Iterate reversed: named_modules() is a pre-order DFS (ancestors before
