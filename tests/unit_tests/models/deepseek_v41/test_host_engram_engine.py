@@ -4,7 +4,9 @@ import argparse
 from datetime import timedelta
 from functools import partial
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -20,10 +22,10 @@ from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
 from torchturbo.engine import TorchTurboEngine
 from torchturbo.engine.checkpoint.format import CheckpointFormat
 from torchturbo.engine.checkpoint.layout import HF_INDEX_FILE, HF_MODEL_DIR
-from torchturbo.engine.checkpoint.metadata import load_metadata, save_metadata
+from torchturbo.engine.checkpoint.metadata import SCHEMA_VERSION, load_metadata, save_metadata
 from torchturbo.engine.config import ActivationCheckpointingConfig, EngineConfig
 from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
-from torchturbo.models.deepseek_v41.engram import NgramHashState, token_map_digest
+from torchturbo.models.deepseek_v41.engram import NgramHashState, build_compressed_token_map, token_map_digest
 from torchturbo.models.modules.cpu_resident import NodeSharedCPUResidentParameter
 from torchturbo.parallel import FSDPParallelPlan
 from torchturbo.runtime import TurboDevice
@@ -84,6 +86,43 @@ def test_engram_rejects_invalid_lookup_config(config):
     text.engram_num_embeddings = [64, 64]
     with pytest.raises(ValueError, match="layer ids must be unique"):
         NgramHashState(config, text).build(torch.device("cpu"))
+
+
+@pytest.mark.parametrize("framework", ["lf"])
+def test_host_resume_checks_ordered_token_map(tmp_path, framework):
+    def tokenizer(words):
+        vocab = {word: i for i, word in enumerate(words)}
+        return PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")))
+
+    source = tokenizer(["<unk>", "word", "WORD", "text"])
+    changed = tokenizer(["<unk>", "word", "text", "WORD"])
+    mapping, size = build_compressed_token_map(source)
+    other, other_size = build_compressed_token_map(changed)
+    assert size == other_size and mapping != other
+
+    text = {
+        "engram_host_offload": True, "train_engram": False, "indexer_kl_loss_coeff": 0,
+        "engram_layer_ids": [1], "engram_num_embeddings": [67], "engram_token_map_digest": token_map_digest(mapping),
+    }
+    save_metadata({"schema_version": SCHEMA_VERSION, "model_config": {"text_config": text}}, str(tmp_path))
+    launcher = Path(__file__).parents[4] / "scripts/runs/deepseek_v41" / f"{framework}_text_sft.sh"
+    model = tmp_path / "model"
+    env = dict(os.environ, MODEL=str(model), RESUME_FROM_CHECKPOINT=str(tmp_path),
+               DATASET="tiny", DATASET_DIR=str(tmp_path), OUTPUT_DIR=str(tmp_path / "output"), NNODES="1")
+    cmd = ["bash", launcher, "--print-command"]
+    source.save_pretrained(model)
+    DeepseekV41Config(text_config=text).save_pretrained(model)
+    assert "--resume_from_checkpoint" in subprocess.check_output(cmd, env=env, text=True, timeout=60)
+    DeepseekV41Config(text_config={**text, "indexer_kl_loss_coeff": 0.5}).save_pretrained(model)
+    result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60, check=False)
+    assert result.returncode != 0 and "indexer_kl_loss_coeff conflicts" in result.stderr
+    DeepseekV41Config(text_config={**text, "engram_pad_token_id": 1}).save_pretrained(model)
+    result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60, check=False)
+    assert result.returncode != 0 and "Engram layout conflicts" in result.stderr
+    DeepseekV41Config(text_config=text).save_pretrained(model)
+    changed.save_pretrained(model)
+    result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60, check=False)
+    assert result.returncode != 0 and "Engram token map mismatch" in result.stderr
 
 
 def test_npu_engram_requires_host_tables(config):
