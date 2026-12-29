@@ -80,6 +80,9 @@ class FSDPPlanSpec:
         Media balancing mode and the model's input/output adapter. Hooks are
         installed only when the resolved spec has a mode. Non-None fields in
         a partial spec override the corresponding model defaults.
+    cast_forward_inputs:
+        Optional input-cast override for an explicitly sharded module.
+        None retains the backend policy. Expert precision takes precedence.
     """
 
     placement: FSDPPlacementSpec | None = None
@@ -89,6 +92,7 @@ class FSDPPlanSpec:
     replace_module: Any | None = None
     module_kwargs: dict[str, Any] = field(default_factory=dict)
     vision_balance: VisionBalanceSpec | None = None
+    cast_forward_inputs: bool | None = None
 
     def __post_init__(self) -> None:
         if self.vision_balance is not None and not isinstance(
