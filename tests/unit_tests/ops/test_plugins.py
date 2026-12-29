@@ -325,6 +325,39 @@ def test_explicit_backward_takes_precedence(plugin_module):
     torch.testing.assert_close(x.grad, torch.full_like(x, 7))
 
 
+@pytest.mark.parametrize("overrides,expected", [
+    ({}, "gate"),
+    ({"swiglu": "external::swiglu"}, "swiglu"),
+    ({"swiglu": "external::swiglu", "gated_activation": "external::gate"}, "gate"),
+])
+def test_packed_gate_plugin_precedence(plugin_module, overrides, expected):
+    calls = []
+
+    def swiglu(x):
+        calls.append("swiglu")
+        gate, up = x.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
+
+    def gate(x, *, activation_func, limit, clamp_gate_after_activation):
+        calls.append("gate")
+        gate, up = x.chunk(2, dim=-1)
+        return activation_func(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+
+    ops = dispatcher(
+        plugin_module,
+        binding(op_name="swiglu", impl_name="external::swiglu", target=swiglu, priority=101),
+        binding(op_name="gated_activation", impl_name="external::gate", target=gate, priority=500),
+        overrides=overrides,
+    )
+    x = torch.linspace(-16, 16, 32).reshape(4, 8).requires_grad_()
+    options = {"activation_func": torch.nn.functional.silu, "limit": 10.0}
+    actual = ops.gated_activation(x, **options)
+    reference = ops.gated_activation(x, **options, impl="torch_gated_activation")
+    assert calls == [expected]
+    torch.testing.assert_close(actual, reference, rtol=1e-6, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), x), torch.autograd.grad(reference.sum(), x))
+
+
 def test_availability_missing_dependency_keeps_fallback_diagnostics(plugin_module, caplog):
     caplog.set_level(logging.INFO, logger="torchturbo.ops.dispatcher")
     ops = dispatcher(plugin_module, binding(

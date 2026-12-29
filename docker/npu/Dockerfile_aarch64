@@ -1,5 +1,5 @@
 # Use the CANN 9.2.1 runtime for Ascend A3 on openEuler with Python 3.11.
-FROM quay.io/ascend/cann:9.2.1-a3-openeuler24.03-py3.11
+FROM quay.io/ascend/cann:9.2.1-a3-openeuler24.03-py3.11 AS npu-base
 
 # Install build tools, tmux, NFS utilities, ossutil, and installation dependencies.
 RUN dnf install -y \
@@ -91,3 +91,19 @@ RUN if [ -f /etc/ssh/sshd_config ]; then \
         sed -i '/^[[:space:]#]*PasswordAuthentication[[:space:]]/d' /etc/ssh/sshd_config && \
         echo 'PasswordAuthentication no' >> /etc/ssh/sshd_config; \
     fi
+
+# Build with --target deepseek-v41 for the CANN transformer extension.
+FROM npu-base AS deepseek-v41
+ARG CANN_OPS_TRANSFORMER_WHEEL
+# CANN puts its own site-packages first on PYTHONPATH. Install an optional
+# matching wheel there so the bundled bindings cannot shadow it.
+RUN --mount=type=bind,target=/build \
+    if [ -n "${CANN_OPS_TRANSFORMER_WHEEL}" ]; then \
+        python -m pip install --no-cache-dir --no-deps --upgrade \
+            --target "${ASCEND_TOOLKIT_HOME}/python/site-packages" \
+            "cann-ops-transformer @ file:///build/${CANN_OPS_TRANSFORMER_WHEEL}"; \
+    fi \
+    && python -c 'import sys; from importlib.util import find_spec; find_spec("cann_ops_transformer") or sys.exit("Missing cann_ops_transformer. Supply CANN_OPS_TRANSFORMER_WHEEL.")'
+
+# Keep the shared image independent of the optional extension.
+FROM npu-base AS npu

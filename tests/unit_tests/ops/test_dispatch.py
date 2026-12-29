@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -145,6 +146,32 @@ def test_invalid_policy_errors_when_initializing_dispatcher():
             registry=ops_registry,
             default_policy="unknown",
         )
+
+
+@pytest.mark.parametrize("overrides,fused", [
+    ({}, True),
+    ({"swiglu": "torch_swiglu"}, False),
+    ({"gated_activation": "torch_gated_activation", "swiglu": "npu_fused_swiglu"}, False),
+])
+def test_packed_gate_respects_dispatcher_overrides(monkeypatch, overrides, fused):
+    def swiglu(x, dim):
+        gate, up = x.chunk(2, dim)
+        return F.silu(gate) * up
+
+    kernel = Mock(side_effect=swiglu)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_swiglu=kernel))
+    dispatcher = OpDispatcher(device_runtime=NpuRuntime(), registry=ops_registry, overrides=overrides)
+    x = torch.tensor([[-11., -10., 10., 11., -11., -10., 10., 11.]], requires_grad=True)
+    options = {"activation_func": F.silu, "limit": 10.0}
+    with torch.inference_mode():
+        dispatcher.gated_activation(x, **options)
+    actual = dispatcher.gated_activation(x, **options)
+    expected = dispatcher.gated_activation(x, **options, impl="torch_gated_activation")
+    assert kernel.call_count == (2 if fused else 0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x), rtol=0, atol=0,
+    )
 
 
 def test_swiglu_uses_reference_fallback_on_cpu():
