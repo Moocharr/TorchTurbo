@@ -1,6 +1,7 @@
 """FSDP2 distributed backend — ``torch.distributed.fsdp.fully_shard``."""
 
 import functools
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType, MethodType
@@ -10,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.optim import Optimizer
+from transformers.utils import ModelOutput
 
 try:
     from torch.nn.utils import clip_grads_with_norm_, get_total_norm
@@ -2057,6 +2059,16 @@ class FSDP2Backend(BaseBackend):
             )
             component_losses = component_losses.clone()
             dist.all_reduce(component_losses, op=dist.ReduceOp.SUM, group=sp_group)
+
+        auxiliary_sum = getattr(outputs, "auxiliary_loss_sum", None)
+        if auxiliary_sum is not None:
+            if not isinstance(auxiliary_sum, torch.Tensor) or auxiliary_sum.ndim != 0:
+                raise ValueError("auxiliary_loss_sum must be a scalar tensor")
+            total_loss = total_loss + auxiliary_sum / normalizers[0]
+            outputs.auxiliary_loss_sum = None
+            if isinstance(outputs, ModelOutput):
+                # ModelOutput skips mapping updates for None and disables its own pop.
+                OrderedDict.pop(outputs, "auxiliary_loss_sum", None)
 
         return total_loss, tuple(component_losses.unbind())
 
