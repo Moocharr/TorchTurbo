@@ -22,7 +22,7 @@ from .moe import (
     get_expert_indices,
 )
 from .packed_params import get_packed_params
-from .plugins import OpPluginSpec
+from .plugins import OpPluginSpec, PluginOpImpl
 from .providers import iter_provider_modules
 from .registry import OpRegistry
 
@@ -295,6 +295,20 @@ class OpDispatcher:
         if impl is None:
             impl = self._overrides.get(op_name)
         return self._candidate_impl(op_name, self._device_runtime.turbo_device, impl=impl)
+
+    def _selected_candidate(self, op_name: str) -> _Candidate | None:
+        key = self._candidate_key(op_name, self._device_runtime.turbo_device, self._overrides.get(op_name))
+        return self._candidate_impl_cache.get(key)
+
+    def selected_spec(self, op_name: str) -> OpSpec | None:
+        """Return the provider selected at startup, or None for an unavailable optional op."""
+        candidate = self._selected_candidate(op_name)
+        return candidate.spec if candidate is not None else None
+
+    def uses_plugin(self, op_name: str) -> bool:
+        """Return whether the selected provider comes from an external plugin."""
+        candidate = self._selected_candidate(op_name)
+        return candidate is not None and isinstance(candidate.impl, PluginOpImpl)
 
     def log_ops_selection(self) -> None:
         """Log the selected ops for this dispatcher."""

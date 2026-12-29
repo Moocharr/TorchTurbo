@@ -148,7 +148,7 @@ class SparseFlashMla(torch.autograd.Function):
         )
         dq, dori_kv, dcmp_kv, dsinks, _, _ = ops.sparse_flash_mla_grad(
             query,
-            grad_output,
+            grad_output.contiguous(),
             out,
             lse,
             ori_kv=ori_kv_for_grad,
