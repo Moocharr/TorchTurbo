@@ -66,32 +66,59 @@ def model(config):
 
 
 @pytest.fixture
+def planned_moe(config, monkeypatch):
+    from torchturbo.models.deepseek_v41.parallel_plan import get_parallel_plan
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    plan = get_parallel_plan()
+
+    def replace(native, sp_group=None):
+        spec = plan.match(f"layers.{native.layer_idx}.ffn")
+        layer = spec.replace_module(
+            native, hf_config=config, ep_info={"ep_size": 1, "ep_group": None},
+            sp_info={"sp_group": sp_group}, **spec.module_kwargs,
+        )
+        assert layer.submodules is spec.module_kwargs["moe_submodules"]
+        return layer
+
+    return replace
+
+
+@pytest.fixture
 def npu_dispatcher(monkeypatch):
     """Use real dispatch and isolated plugins without requiring a device."""
     import importlib
 
-    from torchturbo.models.deepseek_v41 import model
-    from torchturbo.ops import OpBinding, OpDispatcher, OpImplKind, OpRegistry, registry
+    from torchturbo.models.deepseek_v41 import npu
+    from torchturbo.ops import (
+        OpBinding,
+        OpDispatcher,
+        OpImplKind,
+        OpPolicy,
+        OpRegistry,
+        registry,
+    )
     from torchturbo.ops.plugins import OpPluginSpec
     from torchturbo.runtime import TurboDevice
     from torchturbo.runtime.npu import NpuRuntime
 
     runtime = NpuRuntime()
-    monkeypatch.setattr(model, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(npu, "get_device_runtime", lambda: runtime)
     monkeypatch.delenv("TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR", raising=False)
     OpDispatcher(device_runtime=runtime, registry=registry)
 
-    def configure(targets, overrides=None):
+    def configure(targets, overrides=None, *, policy=OpPolicy.AUTO, kind=OpImplKind.CUSTOM):
         local = OpRegistry()
         for spec in registry.list():
             if spec.kind is OpImplKind.NATIVE:
                 local.register(spec)
         bindings = [
-            OpBinding(name, f"test::{name}", target, (TurboDevice.NPU,), priority=200)
+            OpBinding(name, f"test::{name}", target, (TurboDevice.NPU,), kind=kind, priority=200)
             for name, target in targets.items()
         ]
         dispatcher = OpDispatcher(
-            device_runtime=runtime, registry=local, overrides=overrides,
+            device_runtime=runtime, registry=local, default_policy=policy, overrides=overrides,
             plugin_specs=[OpPluginSpec("test", bindings)],
         )
         monkeypatch.setattr(importlib.import_module("torchturbo.ops.ops"), "_OPS", dispatcher)

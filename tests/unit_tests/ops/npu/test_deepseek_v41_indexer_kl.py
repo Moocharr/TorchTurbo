@@ -1,9 +1,11 @@
 """Compare packed Indexer KL loss and gradients with a dense PyTorch reference."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
-from torchturbo.models.deepseek_v41.npu import packed_indexer_kl_sum
+from torchturbo.models.deepseek_v41.attention import packed_indexer_kl_sum
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime
@@ -35,12 +37,14 @@ def test_indexer_kl_vendor_gradients(mass, ratio, sp_size):
             targets[0, row, :count] = torch.arange(1, count + 1) * (2 * mass / (count * (count + 1)))
     indices, targets = indices.to(device), targets.to(device)
     visible = indices[0, :, :key_count] >= 0
-    target = targets[0, :, :key_count] * supervised[0, :, None]
+    targets = targets * supervised.unsqueeze(-1)
+    target = targets[0, :, :key_count]
     scores = ((q.float() @ k.float().T).relu() * w.unsqueeze(-1)).sum(dim=1)
     scores = scores.masked_fill(~visible, -torch.inf)
     scores = torch.where(visible.any(dim=-1, keepdim=True), scores, 0.0)
     log_p = scores.log_softmax(-1).masked_fill(~visible, 0)
-    expected = (torch.xlogy(target, target) - target * log_p).sum()
+    normalized = torch.nn.functional.normalize(target, p=1, dim=-1)
+    expected = (torch.xlogy(target, normalized) - target * log_p).sum()
 
     metadata = PackedAttentionMetadata.from_boundaries(
         torch.tensor([0, tokens], dtype=torch.int32, device=device), tokens,
@@ -49,9 +53,10 @@ def test_indexer_kl_vendor_gradients(mass, ratio, sp_size):
     losses = []
     for rank in range(sp_size):
         span = metadata.query_shard(sp_size, rank).token_slice
+        local = replace(metadata, query_start=span.start)
         losses.append(packed_indexer_kl_sum(
             q[None, span], k[None], w[None, span], indices[:, span].flip(-1), targets[:, span].flip(-1),
-            supervised[:, span], metadata, ratio=ratio, sp_rank=rank,
+            local, ratio=ratio,
         ))
     actual = sum(losses)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-2)

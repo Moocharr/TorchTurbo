@@ -1,6 +1,7 @@
 """FSDP2 distributed backend — ``torch.distributed.fsdp.fully_shard``."""
 
 import functools
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType, MethodType
@@ -10,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.optim import Optimizer
+from transformers.utils import ModelOutput
 
 try:
     from torch.nn.utils import clip_grads_with_norm_, get_total_norm
@@ -30,7 +32,7 @@ from torchturbo.engine.optimizers import (
 )
 from torchturbo.engine.utils import match_fqn
 from torchturbo.models.modules.attention.ulysses import (
-    patch_forward_for_sp_input_slicing,
+    bind_model_sp_inputs,
     slice_input_tensor,
     ulysses_pad_inputs,
 )
@@ -85,7 +87,6 @@ class _FSDPUnit:
     mesh: Any
     reshard_after_forward: bool | None = None
     cast_forward_inputs: bool | None = None
-    keep_fp32_params: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,12 +486,7 @@ class FSDP2Backend(BaseBackend):
         # first so activation checkpointing wraps it and remains effective.
         sp_info = self.get_sp_info()
         if sp_info["sp_size"] > 1:
-            patch_forward_for_sp_input_slicing(
-                model.get_sequence_parallel_input_slicing_spec(),
-                sp_info["sp_group"],
-                sp_info["sp_size"],
-                sp_info["sp_rank"],
-            )
+            bind_model_sp_inputs(model, **sp_info)
 
         # Freeze model-authored patterns into exact targets before later
         # transformations can add wrappers or replace parameter objects.
@@ -686,11 +682,6 @@ class FSDP2Backend(BaseBackend):
                     mp_policy, cast_forward_inputs=False
                 )
 
-            if mp_policy is not None and unit.keep_fp32_params:
-                target_fsdp_kwargs["mp_policy"] = replace(
-                    target_fsdp_kwargs["mp_policy"], param_dtype=torch.float32
-                )
-
             fully_shard(unit.modules, mesh=unit.mesh, **target_fsdp_kwargs)
             applied.add(unit_idx)
 
@@ -798,9 +789,7 @@ class FSDP2Backend(BaseBackend):
             else None
         )
         if tail_embed_unit is not None:
-            if self.mixed_precision.value == "bf16" and (
-                tail_embed_unit.keep_fp32_params or tail_embed_unit.cast_forward_inputs is False
-            ):
+            if self.mixed_precision.value == "bf16" and tail_embed_unit.cast_forward_inputs is False:
                 merge_norm_with_tail = False
             if merge_norm_with_tail and can_add_auto_unit(final_norm):
                 tail_embed_unit.modules = [final_norm] + tail_embed_unit.modules
@@ -1253,7 +1242,6 @@ class FSDP2Backend(BaseBackend):
             mesh: Any,
             reshard_after_forward: bool | None = None,
             cast_forward_inputs: bool | None = None,
-            keep_fp32_params: bool | None = None,
         ) -> None:
             modules = modules if isinstance(modules, list) else [modules]
             unit_ids = {id(module) for module in modules}
@@ -1265,7 +1253,6 @@ class FSDP2Backend(BaseBackend):
                     mesh=mesh,
                     reshard_after_forward=reshard_after_forward,
                     cast_forward_inputs=cast_forward_inputs,
-                    keep_fp32_params=keep_fp32_params,
                 )
             )
             wrapped_modules.update(unit_ids)
@@ -1304,7 +1291,6 @@ class FSDP2Backend(BaseBackend):
             _add_unit(
                 submodule, target_mesh,
                 cast_forward_inputs=spec.cast_forward_inputs,
-                keep_fp32_params=spec.keep_fp32_params,
             )
 
         # Default policy: each ModuleList child is a world-mesh FSDP unit.
@@ -1330,7 +1316,6 @@ class FSDP2Backend(BaseBackend):
                 _add_unit(
                     child, self._world_mesh,
                     cast_forward_inputs=spec.cast_forward_inputs if spec is not None else None,
-                    keep_fp32_params=spec.keep_fp32_params if spec is not None else None,
                 )
 
         units = self._optimize_fsdp_units(model, units)
@@ -2081,6 +2066,9 @@ class FSDP2Backend(BaseBackend):
                 raise ValueError("auxiliary_loss_sum must be a scalar tensor")
             total_loss = total_loss + auxiliary_sum / normalizers[0]
             outputs.auxiliary_loss_sum = None
+            if isinstance(outputs, ModelOutput):
+                # ModelOutput skips mapping updates for None and disables its own pop.
+                OrderedDict.pop(outputs, "auxiliary_loss_sum", None)
 
         return total_loss, tuple(component_losses.unbind())
 

@@ -72,6 +72,8 @@ class GroupedMLP(torch.nn.Module):
         use_te: bool,
         config: MoEConfig,
         layer_number: int = None,
+        *,
+        activation_in_fp32: bool = False,
     ):
         super().__init__()
         if config.moe_virtual_expert_load_balance and use_te:
@@ -103,10 +105,10 @@ class GroupedMLP(torch.nn.Module):
                 )
 
             def glu(x):
-                if (
-                    self.config.activation_func is F.silu
-                    and self.swiglu_limit == 0.0
-                ):
+                if activation_in_fp32:
+                    # Keep the gated product in FP32 through routing-weight multiplication.
+                    x = x.float()
+                elif self.config.activation_func is F.silu and self.swiglu_limit == 0.0:
                     return ops.swiglu(x)
                 return ops.gated_activation(
                     x,

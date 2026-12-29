@@ -28,9 +28,17 @@ Each node shares one copy of the frozen BF16 tables across its local ranks.
 Reserve enough free space in `/dev/shm` for all tables on each node,
 independent of EP size. For example, two tables with 768,022,850 rows in
 total and 256 BF16 values per row require 366.22 GiB before overhead.
-The Engram projections remain trainable. With activation checkpointing
-enabled, each Engram is checkpointed independently of its decoder and
-repeats the host lookup during backward.
+Before the decoder loop, each rank looks up its local rows once per frozen
+host table and transfers the BF16 vectors to the device. Activation
+checkpointing retains these vectors for backward and recomputes the
+trainable Engram projection and gate independently of the decoder.
+For two tables with 24 vectors of width 256 per token, a 128K sequence at SP16 keeps
+192 MiB of vectors per rank (96 MiB at SP32) for a microbatch of one.
+With SP, each rank embeds its own slice and copies its local token IDs
+plus at most `engram_max_ngram_size - 1` left neighbors to the CPU for Host
+Engram. The CPU computes hashes and looks up rows using the packed sample
+boundaries, so n-grams never cross samples. Device-resident tables keep
+hashing on the model device.
 
 Only the text backbone is trained. Training the MTP or DSpark draft layers
 is not supported. Load the original 40-layer checkpoint with `--tt_enable_mtp false`.
@@ -39,9 +47,12 @@ Its three MTP layers and their weights are skipped. TorchTurbo keeps the
 Keep the original checkpoint configuration and files intact.
 
 A compressed layer that reuses KV must match the compression ratio of
-the most recent KV source. For fused attention, supply one packed token
-row with padding only at the right edge. The Engine passes global sample
-boundaries and slices the queries across SP ranks.
+the most recent KV source. Reindex also requires that source to produce
+Indexer keys, even with Indexer KL disabled. For fused attention, supply
+one packed token row with padding only at the right edge. The Engine
+passes global sample boundaries and slices the queries across SP ranks.
+Fused MLA handles the sliding window internally. Explicit window indices
+are built only when computing an Indexer KL target on this path.
 
 ## Training Examples
 
@@ -160,14 +171,16 @@ to reproduce uninterrupted training. A completed cosine schedule can
 restore a zero learning rate even if you increase `MAX_STEPS`, leaving
 the first resumed update unchanged. Unset the resume variable for a new run.
 
-Both launchers and `engine.load_from_checkpoint` check Host Engram settings
-and the Indexer KL coefficient before restoring native weights. Checkpoints
-with trainable Engram tables are unsupported. For frozen Host tables,
-the ordered token map must match the saved digest.
-A tokenizer with the same vocabulary size can still map tokens to different
-rows. A mismatch stops the restore. When an older checkpoint lacks a
-recognized digest, the check warns and allows the restore to proceed.
-Use the original tokenizer in that case.
+Engram reads the tokenizer from the model directory passed to the Engine,
+including when a config is supplied separately and weight loading is disabled.
+Both launchers and `engine.load_from_checkpoint` check Engram offload mode
+and the Indexer KL coefficient before restoring native weights. Frozen
+tables on the host and on the device must match the saved layout and
+ordered token map. A tokenizer with the same vocabulary size can still
+map tokens to different rows. A mismatch stops the restore. For older
+checkpoints without a recognized token map digest, restore checks the
+layout and warns that the mapping cannot be verified. Use the original
+tokenizer in that case. Checkpoints with trainable tables are unsupported.
 
 Periodic saves include model and optimizer DCP plus scheduler state. The
 example exports HF weights at the final Swift checkpoint under
@@ -213,9 +226,10 @@ are for the underlying Python entry points. Qualify each CE path separately.
 
 ### CSA2 Compressor Selection
 
-Check the `compressor` row in the TorchTurbo dispatcher log. With the
-built-in CANN provider it lists `cann_compressor` under `Implementation`.
-The log shows availability. To verify execution, run a supported BF16
+Check the `compressor` row in the TorchTurbo dispatcher log for the
+selected provider. The `DeepSeek V4.1 active NPU bindings` log records
+which providers the model actually installs. With CANN, look for
+`cann_compressor` in both logs. To verify execution, run a supported BF16
 packed sample with at least one complete compression block and check
 the device trace. An empty block set takes the Torch fallback.
 
@@ -243,21 +257,53 @@ Keep Indexer KL and the parallel configuration unchanged for a Compressor
 comparison. This fallback can still use fused RMSNorm.
 
 Use SP1 and `text_config.indexer_kl_loss_coeff: 0` with NATIVE or CUSTOM.
-CUSTOM requires a matching provider for each operation, including
-`gated_activation` for routed experts. The model does not pin a Torch
-implementation over a user override.
+With either policy on BF16 NPU, the model installs only the fusions
+requested in `ops.overrides`. CUSTOM still requires a matching provider
+for operations dispatched directly by shared modules, including
+`gated_activation` for routed experts.
 With BF16 and AUTO on NPU, `on_parallelized` checks local model constraints
 and kernel availability after module replacement. The dispatcher selects
-providers by priority or `ops.overrides`. An explicit `gated_activation`
-override takes precedence for routed experts. Shared experts can still
-use fused `swiglu` in the same run. CSA2 calls `ops.compressor` for
-pooling, then `ops.rms_norm`. When RMSNorm resolves to Native, the model
-keeps native RMSNorm and Compressor to preserve the BF16 output boundary.
+providers by priority or `ops.overrides`. The model honors selected external
+bindings of either `OpImplKind.NATIVE` or `OpImplKind.CUSTOM`. Built-in native
+implementations keep the model's original path.
+
+Routed experts use the shared GroupedMLP FP32 gate. For this gate, an
+explicit `gated_activation` override takes precedence over an explicit
+`swiglu` override. With neither override,
+AUTO prefers a selected `gated_activation` plugin over a `swiglu` plugin.
+Shared experts use their own `swiglu` binding.
+
+At SP1 with KL disabled, sparse MLA, CSA2 Compressor and Lightning Indexer
+can use fused providers independently. CSA2 applies its configured RMSNorm
+after pooling. Native RMSNorm keeps FP32 scaling and rounds the output to
+BF16 even with fused pooling. Candidate generation and selection share a
+packed layout and switch together. Incompatible explicit overrides fail
+at startup, including a Compressor override with the disable flag set.
+SP greater than one requires fused sparse MLA. The packed attention adapter
+installs the implicit sliding window and MLA forward together. The dispatcher
+passes precomputed `max_seqlens` to the built-in provider and to plugins that
+accept this keyword or arbitrary keyword arguments. For standard `nn.Module`
+plugins, it checks the `forward` signature and calls the module so hooks still run.
+
+On this path, ratio-1 KV sources project and normalize local tokens before
+gathering the narrower vectors. Ranks trim alignment padding after the
+gather. Ratio-2 sources still gather hidden states before pooling so that
+blocks can cross an SP boundary within a sample. The change in gradient
+reduction order for ratio 1 can introduce BF16 rounding differences.
 
 Use identical providers, overrides, precision and fusion settings on all
 ranks. Each rank selects locally. The fused Indexer scores local queries
 against the visible prefix of each sample's global compressed keys.
-The native Indexer can require substantial memory for long sequences.
+Sparse MLA reuses the validated selection, sorted indices and TND boundaries
+across layers sharing the same TopK. The fused Indexer keeps these indices
+in INT32. A single ordered group covering all local queries returns
+the MLA output directly. Other shards concatenate output views in local
+query order with any right padding in the same operation. The native Indexer can require substantial memory for long
+sequences.
+
+The MFU estimate counts attention slots and Indexer score pairs separately
+for each packed sample. The score estimate is an upper bound before causal
+masking and candidate filtering.
 
 ### Indexer KL and Full-Checkpoint Verification
 
@@ -265,7 +311,23 @@ Set a positive `text_config.indexer_kl_loss_coeff` only with the packed
 sparse attention and Lightning Indexer fusions enabled. The CANN
 `sparse_lightning_indexer_kl_loss_grad` and
 `sparse_lightning_indexer_kl_loss_grad_metadata` entry points are required.
-The startup check reports a missing dependency to all ranks.
+The startup check reports a missing dependency to all ranks. The
+`sli_kl_loss` provider builds its own metadata. Remove the former
+`sli_kl_loss_grad_metadata` override from custom configurations.
+
+Each SP rank selects supervised query rows once per forward. The detached
+target is computed in batches of up to 32 selected rows. Each batch writes
+directly to its original positions in a preallocated target tensor and
+releases its temporary KV and logit tensors before the next batch. This preserves the full causal layout
+for the fused KL kernel and gives ignored rows zero target mass.
+
+For each query, let `p` be the detached attention probabilities of the
+selected compressed blocks and `Z = sum(p)`. The window and sink also
+receive attention, so `Z` can be less than one. The reported loss sums
+`Z * KL(p / Z || prediction)`, matching the CANN gradient. A query with
+zero mass contributes zero. KL moves invalid slots to the end in bounded
+chunks, keeping each target paired with its original slot. With TopK 512
+the temporary int64 permutation uses at most 8 MiB per rank.
 
 Local pytest checks cover the Indexer KL math and startup failure propagation
 with CPU/Gloo. The separate four-rank Engine/LLaMA-Factory driver,
@@ -295,10 +357,10 @@ NPU providers are in [ops/providers/npu](../../../src/torchturbo/ops/providers/n
 | Commit | Responsibility | Entry points |
 | --- | --- | --- |
 | M01 | Native model, HF conversion, standard FSDP2 and EP | `modeling_deepseek_v41.py`, `model.py`, `parallel_plan.py`, `mfu.py` |
-| M02–M03 | RMSNorm, SwiGLU and mHC | `npu.py` selection, `mhc_pre_sinkhorn_premix.py`, `mhc_post.py` |
-| M04–M05 | CANN CSA2, sparse MLA and Lightning Indexer | `npu.py` packing, `cann_compressor.py`, `sparse_flash_mla.py`, `lightning_indexer_v2.py`, `sparse_lightning_indexer.py` |
-| M06 | Packed and SP training | `packed_metadata.py`, `install_sequence_parallel()` |
-| M07 | Indexer KL | `model.py` startup, `modeling_deepseek_v41.py` target, `sparse_lightning_indexer_kl_loss_grad.py` backward |
+| M02–M03 | RMSNorm, SwiGLU and mHC | `npu.py::resolve_fusions`, `model.py::on_parallelized`, `mhc_pre_sinkhorn_premix.py`, `mhc_post.py` |
+| M04–M05 | CANN CSA2, sparse MLA and Lightning Indexer | `npu.py` kernel selection, `attention.py` packed CSA2, MLA and Indexer, `cann_compressor.py`, `sparse_flash_mla.py`, `lightning_indexer_v2.py`, `sparse_lightning_indexer.py` |
+| M06 | Packed and SP training | `packed_metadata.py`, `attention.py::SequenceParallelContext`, `model.py::on_parallelized` |
+| M07 | Indexer KL | `model.py` startup and loss reduction, `attention.py` target, `sparse_lightning_indexer_kl_loss_grad.py` backward |
 | M08 | Frozen node-shared Host Engram | `engram.py`, `model.py` |
 | M10–M11 | Swift and LF | `swift_template.py`, `lf_template.py`, [launchers](../../../scripts/runs/deepseek_v41) |
 | M12 | Training and validation guide | This document |

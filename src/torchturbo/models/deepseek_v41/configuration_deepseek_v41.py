@@ -152,7 +152,6 @@ class DeepseekV41TextConfig(PretrainedConfig):
         self.candidate_source_layer_id = candidate_source_layer_id
         self.candidate_topk_blocks = candidate_topk_blocks
         self.candidate_block_size = candidate_block_size
-        # Preserve the checkpoint setting so Native can reject KL training.
         self.indexer_kl_loss_coeff = indexer_kl_loss_coeff
         self.engram_host_offload = engram_host_offload
         self.train_engram = train_engram
@@ -184,6 +183,48 @@ class DeepseekV41TextConfig(PretrainedConfig):
             self.engram_max_ngram_size, self.engram_n_heads, self.engram_pad_token_id,
             self.engram_vocab_size, self.engram_compressed_vocab_size, self.vocab_size,
         )
+
+    def validate_attention_layout(self) -> None:
+        """Validate shared KV, Indexer keys and candidates for the decoder layers."""
+        if len(self.compress_ratios) != self.num_hidden_layers:
+            raise ValueError("compress_ratios must contain one ratio per decoder layer.")
+        candidate_source = self.candidate_source_layer_id
+        if candidate_source >= 0:
+            if candidate_source >= self.num_hidden_layers:
+                raise ValueError("candidate_source_layer_id must identify an existing decoder layer.")
+            if self.compress_ratios[candidate_source] <= 0:
+                raise ValueError("candidate_source_layer_id requires a positive compression ratio.")
+            if (
+                candidate_source not in self.kv_source_layer_ids
+                or candidate_source not in self.index_source_layer_ids
+            ):
+                raise ValueError("candidate_source_layer_id must identify a joint KV and index source.")
+        index_layers = set(self.index_source_layer_ids)
+        if any(not 0 <= layer < self.num_hidden_layers for layer in index_layers):
+            raise ValueError("index_source_layer_ids must identify existing decoder layers.")
+        kv_ratio = topk_ratio = None
+        has_index_key = False
+        for layer, ratio in enumerate(self.compress_ratios):
+            indexes = layer in index_layers
+            if indexes and 0 <= candidate_source < layer and ratio > 0:
+                candidate_ratio = self.compress_ratios[candidate_source]
+                if ratio != candidate_ratio:
+                    raise ValueError(
+                        f"Layer {layer} cannot reuse candidates from ratio {candidate_ratio} at ratio {ratio}."
+                    )
+            if layer in self.kv_source_layer_ids:
+                kv_ratio = ratio
+                has_index_key = indexes
+                if indexes:
+                    topk_ratio = ratio
+                elif topk_ratio is not None and ratio != topk_ratio:
+                    raise ValueError(
+                        f"KV source layer {layer} cannot reuse top-k from ratio {topk_ratio} at ratio {ratio}."
+                    )
+            elif ratio > 0 and ratio != kv_ratio:
+                raise ValueError(f"Layer {layer} requires a preceding KV source with ratio {ratio}.")
+            if indexes and (ratio <= 0 or not has_index_key):
+                raise ValueError(f"Indexer layer {layer} requires an Indexer key source with ratio {ratio}.")
 
     def validate_sft_settings(self) -> None:
         if not isinstance(self.engram_host_offload, bool) or not isinstance(self.train_engram, bool):

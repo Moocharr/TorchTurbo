@@ -8,8 +8,10 @@ Packed masks use positive sample IDs and zero for padding.
 """
 
 import math
+from dataclasses import dataclass
 from functools import wraps
 from typing import Any, NamedTuple, NoReturn, Optional, Self
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -21,7 +23,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from . import packed_metadata as packed
 from .configuration_deepseek_v41 import DeepseekV41Config
-from .engram import DeepseekV41Engram, NgramHashState
+from .engram import DeepseekV41Engram, EngramRows, NgramHashState
 
 from ...utils.functools import cache
 
@@ -56,18 +58,44 @@ def _yarn_inv_freq(
     return freqs / factor * (1 - smooth) + freqs * smooth
 
 
-def apply_rope_at_positions(
-    x: torch.Tensor,
-    inv_freq: torch.Tensor,
-    positions: torch.LongTensor,
-    inverse: bool = False,
-) -> torch.Tensor:
-    """Rotate the last dim of ``x`` (the rope part) at the given positions.
+def _rotary_phases(inv_freq: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    freqs = positions.unsqueeze(-1).float() * inv_freq.float()
+    return torch.polar(torch.ones_like(freqs), freqs)
 
-    ``x``: [b, s, d] or [b, s, h, d]; ``positions``: [b, s].
-    """
-    freqs = positions.unsqueeze(-1).float() * inv_freq.float().to(x.device)
-    freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
+
+class RotaryFrequencies(NamedTuple):
+    plain: torch.Tensor
+    yarn: torch.Tensor
+    yarn_inv_freq: torch.Tensor
+
+
+class DeepseekV41RotaryEmbedding(nn.Module):
+    """Share local token phases across layers without a maximum-length table."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.register_buffer("inv_freq_plain", None, persistent=False)
+        self.register_buffer("inv_freq_yarn", None, persistent=False)
+
+    def forward(self, position_ids: torch.Tensor) -> RotaryFrequencies:
+        if self.inv_freq_plain is None:
+            config = self.config
+            dim = config.qk_rope_head_dim
+            plain = 1.0 / (config.rope_theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+            self.inv_freq_plain = plain.to(position_ids.device)
+            self.inv_freq_yarn = _yarn_inv_freq(
+                dim, config.compress_rope_theta, config.rope_factor,
+                config.original_max_position_embeddings, config.beta_fast, config.beta_slow,
+            ).to(position_ids.device)
+        return RotaryFrequencies(
+            _rotary_phases(self.inv_freq_plain, position_ids),
+            _rotary_phases(self.inv_freq_yarn, position_ids),
+            self.inv_freq_yarn,
+        )
+
+
+def _apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     if inverse:
         freqs_cis = freqs_cis.conj()
     x_complex = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
@@ -81,15 +109,14 @@ def apply_rope_at_positions(
 
 def _rope_tail(
     x: torch.Tensor,
-    inv_freq: torch.Tensor,
-    positions: torch.LongTensor,
+    freqs_cis: torch.Tensor,
     rope_head_dim: int,
     inverse: bool = False,
 ) -> torch.Tensor:
     """Rotate only the trailing rope dims of the last dimension, in place of
     the full-tensor in-place style used by the reference implementation."""
     x_nope, x_rope = torch.split(x, [x.size(-1) - rope_head_dim, rope_head_dim], dim=-1)
-    x_rope = apply_rope_at_positions(x_rope, inv_freq, positions, inverse=inverse)
+    x_rope = _apply_rotary_emb(x_rope, freqs_cis, inverse=inverse)
     return torch.cat([x_nope, x_rope], dim=-1)
 
 
@@ -428,7 +455,6 @@ class DeepseekV41Indexer(nn.Module):
 
     def __init__(self, config, compress_ratio: int, owns_k: bool, is_candidate_source: bool):
         super().__init__()
-        self.sequence_parallel = None
         self.compress_ratio = compress_ratio
         self.owns_k = owns_k
         self.is_candidate_source = is_candidate_source
@@ -455,43 +481,22 @@ class DeepseekV41Indexer(nn.Module):
     def compute_index_k(
         self,
         latent: torch.Tensor,
-        inv_freq: torch.Tensor,
-        block_positions: torch.LongTensor,
+        freqs_cis: torch.Tensor,
     ) -> torch.Tensor:
         """Project this layer's pre-rope latent into shared index keys
         (kv sources only; the tail rotates at block-start positions)."""
         k = self.k_norm(self.wk(latent))
-        return _rope_tail(k, inv_freq, block_positions, self.rope_head_dim)
-
-    def score(
-        self,
-        x: torch.Tensor,
-        qr: torch.Tensor,
-        index_k: torch.Tensor,
-        inv_freq: torch.Tensor,
-        candidates: Optional[torch.Tensor],
-        metadata: packed.PackedAttentionMetadata,
-        position_ids: torch.LongTensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Score shared keys and return the top-k indices and optional candidate pool.
-
-        ``index_k``: the group's shared index keys. ``candidates`` masks
-        scores into the candidate-source block pool when present.
-        The returned indices use -1 padding.
-        """
-        q, weights = self.project_queries(x, qr, inv_freq, position_ids)
-        return self._select_blocks(q, weights, index_k, candidates, metadata)
+        return _rope_tail(k, freqs_cis, self.rope_head_dim)
 
     def project_queries(
         self,
         x: torch.Tensor,
         qr: torch.Tensor,
-        inv_freq: torch.Tensor,
-        position_ids: torch.LongTensor,
+        freqs_cis: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local indexer queries and weights, including query RoPE."""
         q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
-        q = _rope_tail(q, inv_freq, position_ids, self.rope_head_dim)
+        q = _rope_tail(q, freqs_cis, self.rope_head_dim)
         weights = self.weights_proj(x) * (self.softmax_scale * self.n_heads ** -0.5)
         return q, weights
 
@@ -503,12 +508,9 @@ class DeepseekV41Indexer(nn.Module):
         candidates: Optional[torch.Tensor],
         metadata: packed.PackedAttentionMetadata,
     ):
-        local_mask = metadata.segment_ids
-        position_ids = metadata.position_ids
-        if self.sequence_parallel is not None and self.sequence_parallel.size > 1:
-            span = self.sequence_parallel.span(q.size(1))
-            local_mask = local_mask[:, span]
-            position_ids = position_ids[:, span]
+        rows = metadata.query_span(q.size(1))
+        local_mask = metadata.segment_ids[:, rows]
+        position_ids = metadata.position_ids[:, rows]
         block_ids, block_positions = packed.packed_compress_kv_ids_and_positions(
             metadata.segment_ids, self.compress_ratio, metadata.position_ids,
         )
@@ -568,70 +570,44 @@ class DeepseekV41Indexer(nn.Module):
 
 
 class DeepseekV41PreAttentionOps(nn.Module):
-    """Projections, window KV, and the shared compressed KV production."""
+    """Project the shared query latent, attention queries, and window KV."""
 
     def __init__(self, config, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
-        self.sequence_parallel = None
         self.n_heads = config.num_attention_heads
         self.head_dim = config.head_dim
         self.rope_head_dim = config.qk_rope_head_dim
         self.eps = config.rms_norm_eps
-        self.compress_ratio = config.compress_ratios[layer_idx]
         self.window_size = config.sliding_window
 
     def forward(
         self,
         x: torch.Tensor,
-        freqs_inv_plain: torch.Tensor,
-        freqs_inv_yarn: torch.Tensor,
+        freqs_cis: torch.Tensor,
         wq_a,
         q_norm,
         wq_b,
         wkv,
         kv_norm,
-        indexer,
-        compress_kv: Optional[torch.Tensor],
-        index_k: Optional[torch.Tensor],
-        candidates: Optional[torch.Tensor],
         metadata: packed.PackedAttentionMetadata,
-        position_ids: torch.LongTensor,
     ):
-        """Returns (q, window kv, window topk, kv_compress, new_topk).
-
-        Only Reindex layers score shared keys and return new indices.
-        """
-        bsz, seqlen, _ = x.size()
-        # Layers with compressed KV rope everything with the compress table
-        # (YaRN + compress_rope_theta); pure sliding-window layers use the
-        # plain table (matches the reference implementation).
-        inv_freq = freqs_inv_yarn if self.compress_ratio > 0 else freqs_inv_plain
+        """Return the shared query latent, attention query, and window KV and indices."""
         rd = self.rope_head_dim
 
         qr = q_norm(wq_a(x))
         q = wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
-        q = _rope_tail(q, inv_freq, position_ids, rd)
+        q = _rope_tail(q, freqs_cis, rd)
 
         kv = kv_norm(wkv(x))
-        kv = _rope_tail(kv, inv_freq, position_ids, rd)
+        kv = _rope_tail(kv, freqs_cis, rd)
 
-        query_start = 0
-        if self.sequence_parallel is not None:
-            kv = self.sequence_parallel.gather(kv)
-            query_start = self.sequence_parallel.span(seqlen).start
-        window_topk = get_window_topk_idxs(
-            self.window_size, bsz, kv.shape[1], x.device, metadata.segment_ids,
-            query_start=query_start, query_end=query_start + seqlen,
-        )
+        kv, window_topk = self._window_kv(kv, metadata)
+        return qr, q, kv, window_topk
 
-        new_topk = None
-        if self.compress_ratio > 0 and indexer is not None:
-            new_topk, _ = indexer.score(
-                x, qr, index_k, inv_freq, candidates, metadata, position_ids
-            )
-
-        return q, kv, window_topk, compress_kv, new_topk
+    def _window_kv(self, kv: torch.Tensor, metadata: packed.PackedAttentionMetadata):
+        window = get_window_topk_idxs(self.window_size, kv.size(0), kv.size(1), kv.device, metadata.segment_ids)
+        return kv, window
 
 
 def _select_kv_rows(kv_states: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
@@ -737,49 +713,41 @@ class DeepseekV41PostAttentionOps(nn.Module):
     def forward(
         self,
         o: torch.Tensor,
-        inv_freq: torch.Tensor,
-        position_ids: torch.LongTensor,
+        freqs_cis: torch.Tensor,
         bsz: int,
         seqlen: int,
         n_local_groups: int,
         wo_a,
         wo_b,
     ):
-        o = _rope_tail(o, inv_freq, position_ids, self.rope_head_dim, inverse=True)
+        o = _rope_tail(o, freqs_cis, self.rope_head_dim, inverse=True)
         o = o.view(bsz, seqlen, n_local_groups, -1)
         wo_a_weight = wo_a.weight.view(n_local_groups, self.o_lora_rank, -1)
         o = torch.einsum("bsgd,grd->bsgr", o, wo_a_weight)
         return wo_b(o.reshape(bsz, seqlen, -1))
 
 
-@torch.no_grad()
-def compressed_attention_target(
-    query: torch.Tensor,
-    original: torch.Tensor,
-    compressed: torch.Tensor,
-    window_slots: torch.Tensor,
-    compressed_slots: torch.Tensor,
-    sinks: torch.Tensor,
-    scale: float,
-) -> torch.Tensor:
-    """Retain the joint attention mass assigned to each selected compressed slot."""
-    # Bound the temporary KV gather even when the full query shard is long.
-    targets = []
-    for start in range(0, query.size(1), 32):
-        stop = start + 32
-        q = query[:, start:stop].float()
-        window = window_slots[:, start:stop]
-        picks = compressed_slots[:, start:stop]
-        window_rows = _select_kv_rows(original, window.clamp_min(0).long()).float()
-        compressed_rows = _select_kv_rows(compressed, picks.clamp_min(0).long()).float()
-        window_logits = (q @ window_rows.transpose(-1, -2)) * scale
-        compressed_logits = (q @ compressed_rows.transpose(-1, -2)) * scale
-        window_logits = window_logits.masked_fill(window.unsqueeze(2) < 0, -torch.inf)
-        compressed_logits = compressed_logits.masked_fill(picks.unsqueeze(2) < 0, -torch.inf)
-        sink = sinks.float().view(1, 1, -1, 1).expand(q.size(0), q.size(1), -1, -1)
-        joint = torch.cat((window_logits, sink, compressed_logits), dim=-1).softmax(-1)
-        targets.append(joint[..., -picks.size(-1):].mean(dim=2))
-    return torch.cat(targets, dim=1)
+class AttentionLossInputs(NamedTuple):
+    """Projections shared by block selection and the optional training objective."""
+
+    query: torch.Tensor
+    original: torch.Tensor
+    compressed: torch.Tensor | None
+    window_slots: torch.Tensor | None
+    selected: torch.Tensor | None
+    index_query: torch.Tensor | None
+    index_key: torch.Tensor | None
+    index_weights: torch.Tensor | None
+    metadata: packed.PackedAttentionMetadata
+
+
+class AttentionOutput(NamedTuple):
+    hidden_states: torch.Tensor
+    selection: tuple[torch.Tensor, torch.Tensor | None] | None
+    auxiliary_loss: torch.Tensor | None
+
+
+AttentionLoss = Callable[["DeepseekV41Attention", AttentionLossInputs], torch.Tensor]
 
 
 class DeepseekV41Attention(nn.Module):
@@ -833,30 +801,6 @@ class DeepseekV41Attention(nn.Module):
         self.pre_attention_ops = DeepseekV41PreAttentionOps(config, layer_idx)
         self.inner_attention_ops = DeepseekV41InnerAttentionOps(config, layer_idx)
         self.post_attention_ops = DeepseekV41PostAttentionOps(config)
-        self.sequence_parallel = None
-
-        # Lazy rope frequencies: plain (theta, no YaRN) and compress
-        # (YaRN + compress theta). Built on first use; None buffers are
-        # skipped by FSDP/to_empty.
-        self.register_buffer("inv_freq_plain", None, persistent=False)
-        self.register_buffer("inv_freq_yarn", None, persistent=False)
-
-    def _ensure_inv_freq(self, device: torch.device):
-        if self.inv_freq_plain is None:
-            dim = self.rope_head_dim
-            freqs = 1.0 / (
-                self.config.rope_theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
-            )
-            self.inv_freq_plain = freqs.to(device)
-        if self.inv_freq_yarn is None:
-            self.inv_freq_yarn = _yarn_inv_freq(
-                self.rope_head_dim,
-                self.config.compress_rope_theta,
-                self.config.rope_factor,
-                self.config.original_max_position_embeddings,
-                self.config.beta_fast,
-                self.config.beta_slow,
-            ).to(device)
 
     def forward(
         self,
@@ -866,67 +810,65 @@ class DeepseekV41Attention(nn.Module):
         topk_idxs: Optional[torch.Tensor],
         candidates: Optional[torch.Tensor],
         metadata: packed.PackedAttentionMetadata,
-        position_ids: torch.LongTensor = None,
-        sft_kl_supervised: Optional[torch.Tensor] = None,
+        freqs_cis: torch.Tensor,
+        attention_loss: AttentionLoss | None = None,
         **kwargs,
-    ):
+    ) -> AttentionOutput:
         bsz, seqlen, _ = hidden_states.size()
-        self._ensure_inv_freq(hidden_states.device)
 
-        # KV sources already scored their new keys. Only Reindex layers
-        # score keys from a preceding layer here.
-        indexer = (
-            self.indexer
-            if self.is_index_source and not self.is_kv_source
-            else None
-        )
-
-        q, kv, window_topk, kv_compress, new_topk = self.pre_attention_ops(
+        qr, q, kv, window_topk = self.pre_attention_ops(
             hidden_states,
-            self.inv_freq_plain,
-            self.inv_freq_yarn,
+            freqs_cis,
             self.wq_a,
             self.q_norm,
             self.wq_b,
             self.wkv,
             self.kv_norm,
-            indexer,
-            compress_kv,
-            index_k,
-            candidates,
             metadata,
-            position_ids,
         )
 
-        used_topk = new_topk if new_topk is not None else topk_idxs
+        selection = index_query = index_weights = None
+        if self.indexer is not None and index_k is not None:
+            # TopK and KL share the projections. Only the Indexer receives KL gradients.
+            index_query, index_weights = self.indexer.project_queries(
+                hidden_states.detach(), qr.detach(), freqs_cis,
+            )
+            with torch.no_grad():
+                topk, pool = self.indexer._select_blocks(
+                    index_query, index_weights, index_k, candidates, metadata,
+                )
+            if topk is not None:
+                topk_idxs = topk
+            if pool is not None:
+                candidates = pool
+            selection = topk_idxs, candidates
+
         if self.compress_ratio == 0:
             # Shared slots persist across the decoder stack. SWA layers only
             # consume original KV, even after a preceding CSA source.
-            kv_compress = used_topk = None
+            compress_kv = topk_idxs = None
         o = self.inner_attention_ops(
-            q, kv, window_topk, kv_compress, used_topk, self.attn_sink, metadata=metadata,
+            q, kv, window_topk, compress_kv, topk_idxs, self.attn_sink, metadata=metadata,
         )
         auxiliary_sum = None
-        if sft_kl_supervised is not None and self.indexer is not None:
-            auxiliary_sum = self.sequence_parallel.indexer_kl_sum(
-                self, hidden_states, position_ids, q, kv, kv_compress, window_topk,
-                used_topk, index_k, metadata, sft_kl_supervised,
+        if attention_loss is not None and self.indexer is not None:
+            inputs = AttentionLossInputs(
+                query=q, original=kv, compressed=compress_kv, window_slots=window_topk,
+                selected=topk_idxs, index_query=index_query, index_key=index_k,
+                index_weights=index_weights, metadata=metadata,
             )
+            auxiliary_sum = attention_loss(self, inputs)
 
-        inv_freq = self.inv_freq_yarn if self.compress_ratio > 0 else self.inv_freq_plain
         attn_output = self.post_attention_ops(
             o,
-            inv_freq,
-            position_ids,
+            freqs_cis,
             bsz,
             seqlen,
             self.n_groups,
             self.wo_a,
             self.wo_b,
         )
-        if sft_kl_supervised is not None:
-            return attn_output, new_topk, auxiliary_sum
-        return attn_output, new_topk
+        return AttentionOutput(attn_output, selection, auxiliary_sum)
 
     def init_weights(self, init_std: float):
         for linear in [self.wq_a, self.wq_b, self.wkv, self.wo_a, self.wo_b]:
@@ -1085,6 +1027,13 @@ class SharedAttentionState(NamedTuple):
     candidates: torch.Tensor | None = None
 
 
+class DecoderOutput(NamedTuple):
+    hidden_states: torch.Tensor
+    pre_mix: torch.Tensor
+    shared: SharedAttentionState
+    auxiliary_loss: torch.Tensor | None
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     def __init__(self, text_config, layer_idx: int, vision_enabled: bool):
         super().__init__()
@@ -1092,7 +1041,6 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.norm_eps = text_config.rms_norm_eps
         self.hc_mult = text_config.hc_mult
         self.is_kv_source = layer_idx in text_config.kv_source_layer_ids
-        self.sequence_parallel = None
 
         self.attn = DeepseekV41Attention(text_config, layer_idx)
         self.ffn = DeepseekV41MoE(text_config, layer_idx, vision_enabled)
@@ -1123,40 +1071,25 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _compute_shared_kv(
         self,
         hidden_states: torch.Tensor,
-        pre_mix: torch.Tensor,
         shared: SharedAttentionState,
         metadata: packed.PackedAttentionMetadata,
-        position_ids: torch.LongTensor,
+        yarn_inv_freq: torch.Tensor,
     ) -> SharedAttentionState:
-        """Build the source state from the incoming delayed mix."""
-        index_k, topk_idxs, candidates = shared.index_k, shared.topk_idxs, shared.candidates
+        """Build shared keys from the same normalized input as attention."""
         attn = self.attn
-        attn._ensure_inv_freq(hidden_states.device)
-        x = self.attn_norm(collapse_hc(hidden_states, pre_mix))
-        global_x = x
-        if self.sequence_parallel is not None and self.sequence_parallel.size > 1:
-            global_x = self.sequence_parallel.gather(x)
-        latent = attn.compressor(global_x, metadata)
+        latent = attn.compressor(hidden_states, metadata)
 
         if latent.size(1) == 0:
-            return SharedAttentionState(latent, candidates=candidates)
-        inv_freq = attn.inv_freq_yarn
-        _, block_positions = packed.packed_compress_kv_ids_and_positions(
-            metadata.segment_ids, attn.compress_ratio, metadata.position_ids
-        )
-        compress_kv = _rope_tail(latent, inv_freq, block_positions, attn.rope_head_dim)
+            return SharedAttentionState(latent, candidates=shared.candidates)
+        block_positions = metadata.block_positions(attn.compress_ratio)
+        # Global block positions can be much longer than a local query shard.
+        # Share phases between both keys, then let checkpointing release them.
+        block_phases = _rotary_phases(yarn_inv_freq, block_positions)
+        compress_kv = _rope_tail(latent, block_phases, attn.rope_head_dim)
+        index_k = shared.index_k
         if attn.indexer is not None and attn.indexer.owns_k:
-            index_k = attn.indexer.compute_index_k(latent.detach(), inv_freq, block_positions)
-        if attn.is_index_source:
-            qr = attn.q_norm(attn.wq_a(x))
-            topk, new_candidates = attn.indexer.score(
-                x, qr, index_k, inv_freq, candidates, metadata, position_ids
-            )
-            if topk is not None:
-                topk_idxs = topk
-            if new_candidates is not None:
-                candidates = new_candidates
-        return SharedAttentionState(compress_kv, index_k, topk_idxs, candidates)
+            index_k = attn.indexer.compute_index_k(latent.detach(), block_phases)
+        return shared._replace(compress_kv=compress_kv, index_k=index_k)
 
     def _hc_pre(self, hidden_states, fn, scale, base, pre_mix):
         """Compute the next mixes and collapse using the incoming delayed mix."""
@@ -1169,14 +1102,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         pre_mix: torch.Tensor,
         shared: SharedAttentionState,
         metadata: packed.PackedAttentionMetadata,
-        position_ids: Optional[torch.LongTensor] = None,
-        sft_kl_supervised: Optional[torch.Tensor] = None,
+        rotary: RotaryFrequencies,
+        attention_loss: AttentionLoss | None = None,
         **kwargs,
-    ):
+    ) -> DecoderOutput:
         """Run the sublayers on the stream after this layer's Engram."""
-        if self.is_kv_source:
-            shared = self._compute_shared_kv(hidden_states, pre_mix, shared, metadata, position_ids)
-
         # Attention sublayer: mixes from the attention-entry stream, applied
         # to the ffn input; the attention input uses the incoming pre-mix
         # (the previous layer's ffn pre).
@@ -1186,17 +1116,19 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_attn_base, pre_mix,
         )
         hidden_states = self.attn_norm(hidden_states)
+        if self.is_kv_source:
+            shared = self._compute_shared_kv(hidden_states, shared, metadata, rotary.yarn_inv_freq)
         attention = self.attn(
             hidden_states,
             *shared,
             metadata,
-            position_ids,
-            sft_kl_supervised,
+            rotary.yarn if self.attn.compress_ratio else rotary.plain,
+            attention_loss,
         )
-        attn_output, new_topk = attention[:2]
-        if new_topk is not None:
-            shared = shared._replace(topk_idxs=new_topk)
-        hidden_states = self.hc_post(attn_output, residual, attn_post, attn_comb)
+        if attention.selection is not None:
+            topk, candidates = attention.selection
+            shared = shared._replace(topk_idxs=topk, candidates=candidates)
+        hidden_states = self.hc_post(attention.hidden_states, residual, attn_post, attn_comb)
 
         # FFN sublayer: the ffn pre-mix becomes the next layer's attention
         # input mix (returned to the caller).
@@ -1210,9 +1142,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
         hidden_states = self.hc_post(hidden_states, residual, ffn_post, ffn_comb)
-        if sft_kl_supervised is not None:
-            return hidden_states, ffn_pre, shared, attention[2]
-        return hidden_states, ffn_pre, shared
+        return DecoderOutput(hidden_states, ffn_pre, shared, attention.auxiliary_loss)
 
     def init_weights(self, init_std: float):
         for norm in [self.attn_norm, self.ffn_norm]:
@@ -1342,6 +1272,13 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
             nn.init.normal_(module.weight, mean=0.0, std=std)
 
 
+@dataclass
+class DeepseekV41CausalLMOutputWithPast(CausalLMOutputWithPast):
+    """Unnormalized auxiliary loss for the same tokens as the language model loss."""
+
+    auxiliary_loss_sum: torch.Tensor | None = None
+
+
 class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     """DeepSeek V4.1 for causal LM (flat layout, checkpoint-compatible)."""
 
@@ -1349,7 +1286,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
     def __init__(self, config: DeepseekV41Config):
         super().__init__(config)
-        self.sequence_parallel = None
         # LLaMA-Factory reads this metadata even for training without generation.
         self.generation_config = GenerationConfig.from_model_config(config)
         text_config = config.text_config
@@ -1357,39 +1293,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             raise NotImplementedError(
                 "DeepSeek V4.1 Native training does not support MTP layers."
             )
-        if len(text_config.compress_ratios) != text_config.num_hidden_layers:
-            raise ValueError("compress_ratios must contain one ratio per decoder layer.")
-        candidate_source = text_config.candidate_source_layer_id
-        if candidate_source >= 0:
-            if candidate_source >= text_config.num_hidden_layers:
-                raise ValueError("candidate_source_layer_id must identify an existing decoder layer.")
-            if text_config.compress_ratios[candidate_source] <= 0:
-                raise ValueError("candidate_source_layer_id requires a positive compression ratio.")
-            if (
-                candidate_source not in text_config.kv_source_layer_ids
-                or candidate_source not in text_config.index_source_layer_ids
-            ):
-                raise ValueError("candidate_source_layer_id must identify a joint KV and index source.")
-        kv_ratio = topk_ratio = None
-        for layer, ratio in enumerate(text_config.compress_ratios):
-            indexes = layer in text_config.index_source_layer_ids
-            if indexes and 0 <= candidate_source < layer and ratio > 0:
-                candidate_ratio = text_config.compress_ratios[candidate_source]
-                if ratio != candidate_ratio:
-                    raise ValueError(
-                        f"Layer {layer} cannot reuse candidates from ratio {candidate_ratio} at ratio {ratio}."
-                    )
-            if layer not in text_config.kv_source_layer_ids:
-                if ratio > 0 and ratio != kv_ratio:
-                    raise ValueError(f"Layer {layer} requires a preceding KV source with ratio {ratio}.")
-                continue
-            kv_ratio = ratio
-            if indexes:
-                topk_ratio = ratio
-            elif topk_ratio is not None and ratio != topk_ratio:
-                raise ValueError(
-                    f"KV source layer {layer} cannot reuse top-k from ratio {topk_ratio} at ratio {ratio}."
-                )
+        text_config.validate_attention_layout()
         if len(text_config.engram_layer_ids) != len(text_config.engram_num_embeddings):
             raise ValueError("Every Engram layer must have a corresponding table size.")
         if not math.isfinite(text_config.gate_temp) or text_config.gate_temp <= 0:
@@ -1400,6 +1304,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             raise ValueError("DeepSeek V4.1 requires exactly one shared expert.")
         self.vocab_size = text_config.vocab_size
         self.padding_idx = config.pad_token_id
+        self.rotary_emb = DeepseekV41RotaryEmbedding(text_config)
 
         self.embed = nn.Embedding(
             text_config.vocab_size, text_config.hidden_size, self.padding_idx
@@ -1430,9 +1335,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.post_init()
         self._freeze_fixed_parameters()
 
-    def _freeze_fixed_parameters(self) -> None:
+    def _freeze_fixed_parameters(self, *, freeze_indexer: bool = True) -> None:
         for module in self.modules():
-            if isinstance(module, DeepseekV41Indexer) and not self.config.text_config.indexer_kl_loss_coeff:
+            if isinstance(module, DeepseekV41Indexer) and freeze_indexer:
                 module.requires_grad_(False)
             elif isinstance(module, DeepseekV41Engram):
                 module.embed.weight.requires_grad_(False)
@@ -1468,6 +1373,25 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
         self.head.weight = new_embeddings.weight
 
+    _prepare_metadata = staticmethod(packed.prepare_metadata)
+
+    def _prepare_engram_inputs(
+        self, input_ids: torch.Tensor, metadata: packed.PackedAttentionMetadata, rows: slice,
+    ) -> tuple[torch.Tensor | EngramRows, ...]:
+        return self.engram_hash.hash_shard(input_ids, metadata, rows).unbind(dim=2)
+
+    def _decoder_inputs(self, embeddings, input_ids, attention_mask, position_ids, cu_seq_lens_q):
+        metadata = self._prepare_metadata(embeddings, attention_mask, position_ids, cu_seq_lens_q)
+        rows = metadata.query_span(embeddings.size(1))
+        if position_ids is None:
+            position_ids = metadata.position_ids[:, rows]
+        engram_inputs = ()
+        if self.engram_hash is not None:
+            if input_ids is None:
+                raise ValueError("input_ids is required when the model has engram layers")
+            engram_inputs = self._prepare_engram_inputs(input_ids, metadata, rows)
+        return metadata, position_ids, engram_inputs
+
     def _compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.head(self.norm(hidden_states))
 
@@ -1488,23 +1412,17 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
-        sft_kl_supervised: Optional[torch.Tensor] = None,
+        attention_loss: AttentionLoss | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> CausalLMOutputWithPast | tuple:
-        """Keep packed boundaries global while queries and RoPE positions are SP-local."""
+    ) -> DeepseekV41CausalLMOutputWithPast | tuple:
+        """Run the text backbone on a packed token row or explicit sample IDs."""
         return_dict = return_dict if return_dict is not None else self.config.return_dict
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         output_attentions = output_attentions if output_attentions is not None else False
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else False
         )
-        kl_coeff = self.config.text_config.indexer_kl_loss_coeff
-        if kl_coeff and self.training:
-            if self.sequence_parallel is None or sft_kl_supervised is None or not return_dict:
-                raise ValueError("Indexer KL training requires the packed Engine SFT input and dict output.")
-        else:
-            sft_kl_supervised = None
 
         if use_cache or past_key_values is not None or output_attentions:
             raise NotImplementedError(
@@ -1524,37 +1442,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
         if inputs_embeds is None:
             inputs_embeds = self.embed(input_ids)
-        batch_size, seq_length = inputs_embeds.shape[:2]
+        metadata, position_ids, engram_inputs = self._decoder_inputs(
+            inputs_embeds, input_ids, attention_mask, position_ids, cu_seq_lens_q,
+        )
 
-        sp = self.sequence_parallel
-        if cu_seq_lens_q is not None:
-            width = seq_length * sp.size if sp is not None else seq_length
-            metadata = packed.PackedAttentionMetadata.from_boundaries(cu_seq_lens_q, width)
-            if position_ids is None:
-                position_ids = metadata.position_ids if sp is None else metadata.position_ids[:, sp.span(seq_length)]
-        else:
-            # Direct HF calls can supply segment IDs without packed SFT boundaries.
-            if attention_mask is None:
-                attention_mask = torch.ones(
-                    (batch_size, seq_length), dtype=torch.long, device=inputs_embeds.device
-                )
-            if position_ids is None:
-                tokens = torch.arange(seq_length, device=inputs_embeds.device).view(1, -1)
-                position_ids = packed.segment_positions(attention_mask, tokens).masked_fill(attention_mask == 0, 0)
-            metadata = (
-                packed.metadata_from_segments(attention_mask) if sp is not None
-                else packed.PackedAttentionMetadata(None, attention_mask, position_ids)
-            )
-
-        engram_hashes = None
-        if self.engram_hash is not None:
-            if input_ids is None:
-                raise ValueError("input_ids is required when the model has engram layers")
-            global_ids = sp.gather(input_ids) if sp is not None else input_ids
-            engram_hashes = self.engram_hash(global_ids, metadata.segment_ids)
-            if sp is not None:
-                engram_hashes = engram_hashes[:, sp.span(seq_length)]
-
+        rotary = self.rotary_emb(position_ids)
         hc_mult = self.config.text_config.hc_mult
         hidden_states = inputs_embeds.unsqueeze(2).repeat(1, 1, hc_mult, 1)
         pre_mix = make_identity_pre_mix(hidden_states, hc_mult)
@@ -1568,31 +1460,16 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 all_hidden_states += (hidden_states,)
 
             if decoder_layer.engram is not None:
-                hash_ids = engram_hashes[:, :, decoder_layer.engram_hash_index, :]
-                hidden_states = decoder_layer.engram(hidden_states, hash_ids)
+                hidden_states = decoder_layer.engram(hidden_states, engram_inputs[decoder_layer.engram_hash_index])
 
+            layer_args = (hidden_states, pre_mix, shared, metadata, rotary, attention_loss)
             if self.gradient_checkpointing and self.training:
-                layer_outputs = self._gradient_checkpointing_func(
-                    decoder_layer.__call__,
-                    hidden_states,
-                    pre_mix,
-                    shared,
-                    metadata,
-                    position_ids,
-                    sft_kl_supervised,
-                )
+                output = self._gradient_checkpointing_func(decoder_layer.__call__, *layer_args)
             else:
-                layer_outputs = decoder_layer(
-                    hidden_states,
-                    pre_mix,
-                    shared,
-                    metadata=metadata,
-                    position_ids=position_ids,
-                    sft_kl_supervised=sft_kl_supervised,
-                )
-            hidden_states, pre_mix, shared = layer_outputs[:3]
-            if sft_kl_supervised is not None and layer_outputs[3] is not None:
-                auxiliary_terms.append(layer_outputs[3])
+                output = decoder_layer(*layer_args)
+            hidden_states, pre_mix, shared = output.hidden_states, output.pre_mix, output.shared
+            if output.auxiliary_loss is not None:
+                auxiliary_terms.append(output.auxiliary_loss)
 
         # Collapse the streams with the last layer's delayed FFN pre-mix.
         hidden_states = collapse_hc(hidden_states, pre_mix)
@@ -1619,14 +1496,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 output += (all_hidden_states,)
             return ((loss,) + output) if loss is not None else output
 
-        outputs = CausalLMOutputWithPast(
+        return DeepseekV41CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             past_key_values=None,
             hidden_states=all_hidden_states,
             attentions=None,
+            auxiliary_loss_sum=torch.stack(auxiliary_terms).sum() if auxiliary_terms else None,
         )
-        if auxiliary_terms:
-            auxiliary_sum = torch.stack(auxiliary_terms).sum() * kl_coeff
-            outputs.auxiliary_loss_sum = self.sequence_parallel.reduce_loss(auxiliary_sum)
-        return outputs

@@ -44,9 +44,8 @@ class DeepseekV41Flops(LLMFlops):
         self.expert_intermediate_size: int = int(g("moe_intermediate_size", default=0))
         self.num_shared_experts: int = int(g("n_shared_experts", "num_shared_experts", default=0))
 
-        # CSA2 layer layout (compress_ratios is per-layer, already normalized
-        # by DeepseekV41TextConfig to num_hidden_layers entries).
-        self.layer_ratios: list[int] = [int(r) for r in (g("compress_ratios", default=[]) or [])]
+        # A checkpoint can append draft ratios after the decoder layers.
+        self.layer_ratios = [int(r) for r in (g("compress_ratios", default=[]) or [])[:self.num_layers]]
         self.kv_source_layer_ids: list[int] = list(g("kv_source_layer_ids", default=[]) or [])
         self.index_source_layer_ids: list[int] = list(g("index_source_layer_ids", default=[]) or [])
         self.index_n_heads: int = int(g("index_n_heads", default=0))
@@ -69,10 +68,6 @@ class DeepseekV41Flops(LLMFlops):
 
     # -- per-layer costs ---------------------------------------------------- #
 
-    def _num_blocks(self, ratio: int) -> int:
-        """Complete compressed blocks in the input (ratio > 0 only)."""
-        return self.S_eff // ratio if ratio > 0 else 0
-
     def _projections_flops(self) -> int:
         """wq_a + wq_b + shared wkv + grouped wo_a/wo_b, one layer."""
         bs = self.B * self.S_eff
@@ -86,14 +81,15 @@ class DeepseekV41Flops(LLMFlops):
         wo_b = flops.linear_flops(bs, self.o_groups * self.o_lora_rank, self.hidden_size)
         return q_path + kv_proj + wo_a + wo_b
 
-    def _scores_flops_for_k(self, k: int) -> int:
-        """qk + pv einsums over ``k`` selected keys (kv doubles as K and V)."""
-        per = 2 * self.B * self.S_eff * self.num_heads * k * self.head_dim
-        return 2 * per
-
     def _scores_flops_for_ratio(self, ratio: int) -> int:
-        k = min(self.window_size, self.S_eff) + min(self.index_topk, self._num_blocks(ratio))
-        return self._scores_flops_for_k(k)
+        """Count window and selected KV slots within each packed sample."""
+        pairs = 0
+        for length in self.seq_segments:
+            slots = min(self.window_size, length)
+            if ratio:
+                slots += min(self.index_topk, length // ratio)
+            pairs += length * slots
+        return 4 * self.B * self.num_heads * self.head_dim * pairs
 
     def _compressor_flops(self, layer_idx: int) -> int:
         """Project each token through wkv and, for pooled blocks, wgate."""
@@ -105,14 +101,19 @@ class DeepseekV41Flops(LLMFlops):
 
     def _indexer_flops(self, layer_idx: int) -> int:
         """Lightning indexer: projections + the O(S * T) score einsum."""
-        num_blocks = self._num_blocks(self.layer_ratios[layer_idx])
-        if num_blocks <= 0:
+        ratio = self.layer_ratios[layer_idx]
+        num_blocks = pairs = 0
+        for length in self.seq_segments:
+            blocks = length // ratio
+            num_blocks += blocks
+            pairs += length * blocks
+        if not num_blocks:
             return 0
         bs = self.B * self.S_eff
         projections = flops.linear_flops(
             bs, self.q_lora_rank, self.index_n_heads * self.index_head_dim
         ) + flops.linear_flops(bs, self.hidden_size, self.index_n_heads)
-        einsum = 2 * self.B * self.S_eff * self.index_n_heads * num_blocks * self.index_head_dim
+        einsum = 2 * self.B * pairs * self.index_n_heads * self.index_head_dim
         if layer_idx in self.kv_source_layer_ids:
             # owns_k: project the shared compressed KV into index keys.
             einsum += flops.linear_flops(self.B * num_blocks, self.head_dim, self.index_head_dim)
@@ -154,7 +155,7 @@ class DeepseekV41Flops(LLMFlops):
         n_engram = sum(1 for i in self.engram_layer_ids if i < n_layers)
 
         proj_per = self._projections_flops()
-        window_per = self._scores_flops_for_k(min(self.window_size, self.S_eff))
+        window_per = self._scores_flops_for_ratio(0)
         comp_per = sum(
             self._scores_flops_for_ratio(r) for r in self.layer_ratios if r > 0
         )
@@ -194,7 +195,7 @@ class DeepseekV41Flops(LLMFlops):
             Component(
                 f"csa2/indexer ({n_index_sources} index sources)",
                 indexer,
-                note="wq_b/weights_proj + O(S*T) score einsum; top-k/relu not counted",
+                note="per-sample score upper bound before causal and candidate filtering",
             ),
             Component(
                 f"ffn/moe ({n_layers} layers)",

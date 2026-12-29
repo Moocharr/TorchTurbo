@@ -61,9 +61,7 @@ def test_fp32_expert_activation_weights_before_rounding(limit, dtype):
         hidden_size=4, moe_ffn_hidden_size=8, gated_linear_unit=True,
         activation_func=F.silu, moe_swiglu_limit=[limit],
     )
-    experts = GroupedMLP(1, False, config, layer_number=0)
-    activate = experts.activation_func
-    experts.activation_func = lambda x: activate(x.float())
+    experts = GroupedMLP(1, False, config, layer_number=0, activation_in_fp32=True)
     values = torch.linspace(-2, 2, 32, dtype=dtype).reshape(2, 16).requires_grad_()
     probs = torch.tensor([[0.37193], [0.79479]], requires_grad=True)
     actual = experts.activation_func_with_probs(values, probs)

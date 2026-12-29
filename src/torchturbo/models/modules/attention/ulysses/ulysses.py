@@ -538,6 +538,10 @@ class SequenceParallelInputSlicingSpec:
         ("text_position_ids", SequencePadding.POSITION),
     )
 
+    @property
+    def _slicer_key(self) -> str:
+        return f"_ulysses_slicer_{self.forward_name}"
+
 
 def _pad_sequence(tensor: Tensor, pad_size: int, padding: SequencePadding) -> Tensor:
     if padding == SequencePadding.POSITION:
@@ -579,9 +583,31 @@ def ulysses_pad_inputs(
     return padded
 
 
+@dataclass
+class _InputSlicer:
+    method: MethodType
+    previous: Callable | None
+    binding: tuple[tuple[tuple[str, int], ...], dist.ProcessGroup | None, int] | None
+
+
+def bind_model_sp_inputs(
+    model: torch.nn.Module,
+    sp_group: dist.ProcessGroup | None,
+    sp_size: int,
+    sp_rank: int,
+) -> None:
+    """Share the model boundary between backend setup and standalone SP changes."""
+    spec = model.get_sequence_parallel_input_slicing_spec()
+    installed = vars(spec.module).get(spec._slicer_key)
+    current = installed.binding if installed is not None else None
+    requested = (spec.sliced_inputs, sp_group, sp_rank) if sp_size > 1 else None
+    if current != requested:
+        patch_forward_for_sp_input_slicing(spec, sp_group, sp_size, sp_rank)
+
+
 def patch_forward_for_sp_input_slicing(
     spec: SequenceParallelInputSlicingSpec,
-    sp_group: dist.ProcessGroup,
+    sp_group: dist.ProcessGroup | None,
     sp_size: int,
     sp_rank: int,
 ) -> None:
@@ -590,7 +616,8 @@ def patch_forward_for_sp_input_slicing(
     Inputs to slice must be passed as keyword arguments and already aligned
     by ``ulysses_pad_inputs``. Every non-None declared input is sliced; masks
     and packed metadata stay global. Install this wrapper before other
-    instance-level forward wrappers.
+    instance-level forward wrappers. Rebinding updates the group and rank
+    without overwriting later wrappers. SP1 detaches the slicer.
 
     Args:
         spec: Model-owned boundary and input dimensions. Repeated installation
@@ -600,32 +627,49 @@ def patch_forward_for_sp_input_slicing(
         sp_rank: Rank within the sequence parallel group.
     """
 
+    # Rebind the existing slicer in place if checkpointing has wrapped it.
+    key = spec._slicer_key
+    installed = vars(spec.module).get(key)
     if sp_size <= 1:
+        if installed is None:
+            return
+        installed.binding = None
+        if vars(spec.module).get(spec.forward_name) is installed.method:
+            if installed.previous is None:
+                delattr(spec.module, spec.forward_name)
+            else:
+                setattr(spec.module, spec.forward_name, installed.previous)
+            delattr(spec.module, key)
         return
 
-    @wraps(spec.original_forward)
+    binding = (spec.sliced_inputs, sp_group, sp_rank)
+    if installed is not None:
+        installed.binding = binding
+        return
+
+    original = spec.original_forward
+
+    @wraps(original)
     def ulysses_wrapped_decoder_forward(self, *args, **kwargs):
-        call_kwargs = kwargs.copy()
-        for input_name, dim in spec.sliced_inputs:
-            value = call_kwargs.get(input_name)
+        current = vars(self)[key].binding
+        if current is None:
+            return original(self, *args, **kwargs)
+        fields, group, rank = current
+        for input_name, dim in fields:
+            value = kwargs.get(input_name)
             if value is None:
                 continue
             if isinstance(value, tuple):
-                call_kwargs[input_name] = tuple(
-                    slice_input_tensor(tensor, dim=dim, group=sp_group, rank=sp_rank)
-                    for tensor in value
+                kwargs[input_name] = tuple(
+                    slice_input_tensor(tensor, dim=dim, group=group, rank=rank) for tensor in value
                 )
             else:
-                call_kwargs[input_name] = slice_input_tensor(
-                    value, dim=dim, group=sp_group, rank=sp_rank
-                )
-        return spec.original_forward(self, *args, **call_kwargs)
+                kwargs[input_name] = slice_input_tensor(value, dim=dim, group=group, rank=rank)
+        return original(self, *args, **kwargs)
 
-    setattr(
-        spec.module,
-        spec.forward_name,
-        MethodType(ulysses_wrapped_decoder_forward, spec.module),
-    )
+    method = MethodType(ulysses_wrapped_decoder_forward, spec.module)
+    setattr(spec.module, key, _InputSlicer(method, vars(spec.module).get(spec.forward_name), binding))
+    setattr(spec.module, spec.forward_name, method)
 
 
 def all_gather_sp_with_grad_reduce(

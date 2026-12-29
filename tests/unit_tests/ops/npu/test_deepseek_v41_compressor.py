@@ -3,9 +3,11 @@
 import pytest
 import torch
 
-from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41TextConfig
+from torchturbo.models.deepseek_v41.attention import compress_csa2
+from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import (
+    DeepseekV41TextConfig,
+)
 from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Compressor
-from torchturbo.models.deepseek_v41.npu import compress_csa2
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime

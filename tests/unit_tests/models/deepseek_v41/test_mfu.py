@@ -30,6 +30,16 @@ def test_training_flops(config, ratio):
     assert got["logits"] == 2 * 8 * 16 * 16
 
 
+def test_packed_flops_respect_sample_boundaries(config):
+    def breakdown(lengths):
+        profile = ComputeProfile(batch_size=1, seq_length=sum(lengths), seq_segments=lengths)
+        return {c.name: c.fwd_flops for c in DeepseekV41Flops(config, profile).components()}
+
+    # Two odd lengths must not combine their trailing tokens into another block.
+    left, right = breakdown([3]), breakdown([5])
+    assert breakdown([3, 5]) == {name: left[name] + right[name] for name in left}
+
+
 def test_flash_sized_config_per_token_magnitude():
     # Per token, the 40 layers account for about 20B MoE, 10B projection,
     # and 3.3B attention score FLOPs. The other components add about 2.4B.

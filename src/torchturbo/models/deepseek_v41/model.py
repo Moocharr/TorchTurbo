@@ -3,37 +3,37 @@
 from __future__ import annotations
 
 import re
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial, wraps
 from types import MethodType
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
+from torch.utils.hooks import RemovableHandle
 from transformers import AutoModelForCausalLM
 
-from ...engine.checkpoint.distributed import collective_check, rank_zero_call
-from ...engine.config import EngineConfig, MixedPrecisionPolicy
 from ...engine.backends.fsdp2.config import CPUOffloadMode
+from ...engine.checkpoint.distributed import collective_check, rank_zero_call
+from ...engine.config import EngineConfig
 from ...engine.metrics.flops import BaseModelFlops
 from ...logging import get_logger
-from ...ops import OpImplKind, OpPolicy, get_ops
 from ...parallel import FSDPParallelPlan
-from ...runtime import TurboDevice, get_device_runtime
+from ...runtime import get_device_runtime
 from ..base import TurboModel
+from ..modules.attention.ulysses import bind_model_sp_inputs
 from ..modules.cpu_resident import NodeSharedCPUResidentParameter
-from ..modules.moe.experts import GroupedMLP
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
+from . import attention
+from .attention import SequenceParallelContext, indexer_attention_loss
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
-from .modeling_deepseek_v41 import (
-    DeepseekV41DecoderLayer,
-    DeepseekV41Expert,
-    DeepseekV41ForCausalLM,
-    DeepseekV41RMSNorm,
-    HcPost,
-)
-from .packed_metadata import PackedAttentionMetadata
+from .engram import prefetch_host_engram
+from .inputs import prepare_packed_inputs
+from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from .packed_metadata import prepare_metadata
 from .parallel_plan import get_parallel_plan
 
 if TYPE_CHECKING:
@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-
 
 def _validate_sft_config(text: DeepseekV41TextConfig, engine_config: EngineConfig) -> None:
     # TODO: Support MTP/DSpark training, resume and HF export together.
@@ -91,10 +90,10 @@ def validate_sft_resume(
         raise ValueError("engram_host_offload conflicts with the checkpoint.")
     if current.indexer_kl_loss_coeff != saved.indexer_kl_loss_coeff:
         raise ValueError("indexer_kl_loss_coeff conflicts with the checkpoint.")
-    if not current.engram_host_offload:
+    if not current.engram_layer_ids and not saved.engram_layer_ids:
         return
     if current.engram_layout() != saved.engram_layout():
-        raise ValueError("Host Engram layout conflicts with the checkpoint.")
+        raise ValueError("Engram layout conflicts with the checkpoint.")
     digest = saved_text.get("engram_token_map_digest", "")
     if not re.fullmatch(r"v1:[0-9a-f]{64}", digest):
         logger.warning_rank0("Cannot verify the Engram token map for this checkpoint.")
@@ -111,13 +110,6 @@ def validate_sft_resume(
         current_digest = token_map_digest(token_map)
     if current_digest != digest:
         raise ValueError("Engram token map mismatch between MODEL and the checkpoint.")
-
-
-def supervised_queries(labels: torch.Tensor, segments: torch.Tensor) -> torch.Tensor:
-    """Apply next-token supervision without crossing packed sample boundaries."""
-    current, following = segments[:, :-1], segments[:, 1:]
-    supervised = (current == following) & (following > 0) & (labels[:, 1:] != -100)
-    return torch.nn.functional.pad(supervised, (0, 1), value=False)
 
 
 class DeepseekV41WeightConverter(BaseWeightConverter):
@@ -157,7 +149,12 @@ class DeepseekV41WeightConverter(BaseWeightConverter):
 class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
     def __init__(self, config: DeepseekV41Config) -> None:
         super().__init__(config)
+        self.sequence_parallel: SequenceParallelContext | None = None
+        self._sp_hooks: list[RemovableHandle] = []
+        self._indexer_kl_sum: Callable[..., torch.Tensor] | None = None
+        self._use_npu_fusions = vars(config).get("_use_npu_fusions", False)
         if config.text_config.engram_host_offload:
+            self._prepare_engram_inputs = MethodType(prefetch_host_engram, self)
             for layer_id in config.text_config.engram_layer_ids:
                 engram = self.layers[layer_id].engram
                 engram.embed.weight = NodeSharedCPUResidentParameter(
@@ -167,6 +164,8 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
     @classmethod
     @contextmanager
     def init_context(cls, config: DeepseekV41Config, engine_config: EngineConfig) -> Iterator[None]:
+        from . import npu
+
         text = config.text_config
         collective_check(lambda: _validate_sft_config(text, engine_config))
         # Source checkpoints may append MTP ratios before base init strips MTP.
@@ -174,16 +173,11 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             text.compress_ratios = text.compress_ratios[:text.num_hidden_layers]
         host_layout = text.engram_layout() if text.engram_host_offload else None
         sp_size = engine_config.parallel_plan.sp_size if engine_config.parallel_plan is not None else 1
-        use_npu_fusions = (
-            engine_config.ops.policy is OpPolicy.AUTO
-            and engine_config.mixed_precision is MixedPrecisionPolicy.BF16
-            and get_device_runtime().turbo_device is TurboDevice.NPU
-        )
         reference_kl, reference_host, reference_ratios, reference_sp = rank_zero_call(
             lambda: (text.indexer_kl_loss_coeff, host_layout, text.compress_ratios, sp_size)
         )
 
-        def check_settings():
+        def check_settings() -> bool:
             if sp_size != reference_sp:
                 raise ValueError("DeepSeek V4.1 requires the same SP size on all ranks.")
             if text.indexer_kl_loss_coeff != reference_kl:
@@ -192,19 +186,16 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                 raise ValueError("DeepSeek V4.1 requires the same decoder compress_ratios on all ranks.")
             if host_layout != reference_host:
                 raise ValueError("DeepSeek V4.1 requires the same Host Engram layout on all ranks.")
-            if text.indexer_kl_loss_coeff and not use_npu_fusions:
-                raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path.")
-            if sp_size != 1 and not use_npu_fusions:
-                raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
+            text.validate_attention_layout()
+            return npu.check_fusion_policy(text, engine_config, sp_size)
 
-        collective_check(check_settings)
+        use_npu_fusions = collective_check(check_settings)
         ac_config = engine_config.activation_checkpointing
         if ac_config.enabled:
             cls._validate_checkpointing(ac_config.use_reentrant)
         with super().init_context(config, engine_config):
             config._attn_implementation = "eager"
             state = cls._force_config_dtype_float32(config.text_config)
-            # The Engine calls on_parallelized inside this scope, before loading weights.
             previous = vars(config).get("_use_npu_fusions")
             config._use_npu_fusions = use_npu_fusions
             try:
@@ -221,73 +212,97 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         return get_parallel_plan()
 
     def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
-        if not self.config._use_npu_fusions:
+        if not self._use_npu_fusions:
             return
 
         from . import npu
 
-        text = self.config.text_config
         sp = parallel_context["sp"]
-        dispatcher = get_ops()
-        # Native RMSNorm rounds before scaling. Keep the model's FP32 scale and final cast.
-        rms_norm = dispatcher.get_impl("rms_norm").op_spec().kind is OpImplKind.CUSTOM
-        swiglu = dispatcher.get_impl("swiglu").op_spec().kind is OpImplKind.CUSTOM
-        fused_grouped = swiglu and "gated_activation" not in dispatcher.overrides
+        text = self.config.text_config
+        resolve = partial(npu.resolve_fusions, text, sp["sp_size"])
+        selected = collective_check(resolve) if text.indexer_kl_loss_coeff else resolve()
+        self._bind_packed_attention(selected, **sp)
+        npu.apply_patches(self, selected)
 
-        # These optional kernels have no Torch provider. Keep the original methods if absent.
-        mhc_pre = mhc_post = False
-        if text.hc_mult == 4 and text.hidden_size % 128 == 0:
-            with suppress(RuntimeError):
-                dispatcher.get_impl("mhc_post")
-                mhc_post = True
-            if text.hc_sinkhorn_iters == 20:
-                with suppress(RuntimeError):
-                    dispatcher.get_impl("mhc_pre_sinkhorn_premix")
-                    mhc_pre = True
-
-        for module in self.modules():
-            if rms_norm and isinstance(module, DeepseekV41RMSNorm):
-                module.forward = MethodType(npu._fused_rms_norm, module)
-            if mhc_pre and isinstance(module, DeepseekV41DecoderLayer):
-                module._hc_pre = MethodType(npu._fused_mhc_pre, module)
-            if mhc_post and isinstance(module, HcPost):
-                module.forward = MethodType(npu._fused_mhc_post, module)
-            if swiglu and isinstance(module, DeepseekV41Expert):
-                module._activate = MethodType(npu._fused_shared_activation, module)
-            if fused_grouped and isinstance(module, GroupedMLP):
-                module.activation_func = MethodType(npu._fused_grouped_activation, module)
-
-        sparse_attention = False
-        with suppress(ValueError, RuntimeError):
-            npu.check_mla_config(text)
-            sparse_attention = dispatcher.get_impl("sparse_flash_mla").op_spec().kind is OpImplKind.CUSTOM
-        indexer = False
-        if sparse_attention and any(
-            layer.attn.indexer is not None and layer.attn.compress_ratio > 0 for layer in self.layers
-        ):
-            try:
-                npu.check_indexer_kernels(text)
-                indexer = True
-            except (ValueError, RuntimeError) as exc:
-                if not text.indexer_kl_loss_coeff:
-                    logger.warning_rank0("Native Indexer may use substantial memory for long sequences: %s", exc)
-
-        if text.indexer_kl_loss_coeff:
-            def check_kl_dependencies():
-                if not indexer:
-                    raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path.")
-                npu.check_indexer_kl_config(text)
-                dispatcher.get_impl("sli_kl_loss_grad_metadata")
-                dispatcher.get_impl("sli_kl_loss")
-
-            collective_check(check_kl_dependencies)
-
-        if not sparse_attention:
-            if sp["sp_size"] > 1:
-                raise NotImplementedError("DeepSeek V4.1 sequence parallelism requires fused sparse attention.")
+    def _bind_packed_attention(
+        self, selected: Collection[str], *, sp_group: torch.distributed.ProcessGroup | None,
+        sp_size: int, sp_rank: int,
+    ) -> None:
+        """Bind the packed kernels and their input hooks in one pass over the layers."""
+        mla = "sparse_flash_mla" in selected
+        indexer = "lightning_indexer_v2" in selected
+        compressor = "compressor" in selected
+        if not (mla or indexer or compressor):
             return
+        if sp_size > 1 and sp_group is None:
+            raise ValueError("DeepSeek V4.1 sequence parallelism requires a process group.")
 
-        npu.install_sequence_parallel(self, sp, use_fused_indexer=indexer, fused_rms_norm=rms_norm)
+        sp = SequenceParallelContext(sp_group, sp_size, sp_rank) if sp_size > 1 else None
+        bind_model_sp_inputs(self, sp_group, sp_size, sp_rank)
+        for hook in self._sp_hooks:
+            hook.remove()
+        self._sp_hooks.clear()
+        self.sequence_parallel = sp
+        self._prepare_metadata = partial(
+            prepare_metadata, require_boundaries=True, sp_size=sp_size, sp_rank=sp_rank,
+        )
+        self._indexer_kl_sum = attention.packed_indexer_kl_sum if "sli_kl_loss" in selected else None
+        if sp is not None and self.engram_hash is not None:
+            self._sp_hooks.append(self.embed.register_forward_pre_hook(sp.slice_embedding_input))
+
+        window_size = self.config.text_config.sliding_window
+        inner_forward = partial(attention.packed_inner_attention, window_size=window_size)
+        project = partial(attention.project_unpooled_kv, sp=sp)
+        shared_kv = partial(attention.compact_shared_kv, compact_indexer=indexer)
+        for layer in self.layers:
+            attn = layer.attn
+            if mla:
+                # The producer and consumer must agree on the original KV span.
+                attn.pre_attention_ops._window_kv = partial(
+                    attention.window_kv, sp=sp, window_size=window_size, ratio=attn.compress_ratio,
+                )
+                inner = attn.inner_attention_ops
+                inner.forward = MethodType(inner_forward, inner)
+            if indexer and attn.indexer is not None:
+                attn.indexer._select_blocks = MethodType(attention.select_indexer_blocks, attn.indexer)
+            if not layer.is_kv_source:
+                continue
+            if mla:
+                layer._compute_shared_kv = MethodType(shared_kv, layer)
+            if attn.compress_ratio == 1:
+                if mla:
+                    attn.compressor.forward = MethodType(project, attn.compressor)
+                continue
+            if sp is not None:
+                hook = attn.compressor.register_forward_pre_hook(sp.gather_compressor_input)
+                self._sp_hooks.append(hook)
+            if compressor and attn.compress_ratio == 2:
+                attn.compressor.forward = MethodType(attention.compress_csa2, attn.compressor)
+
+    @wraps(DeepseekV41ForCausalLM.forward)
+    def forward(self, *args: Any, sft_kl_supervised: torch.Tensor | None = None, **kwargs: Any) -> Any:
+        coeff = self.config.text_config.indexer_kl_loss_coeff
+        if not self.training or not coeff:
+            return super().forward(*args, **kwargs)
+
+        return_dict = kwargs.get("return_dict")
+        if return_dict is None:
+            return_dict = self.config.return_dict
+        if self._indexer_kl_sum is None or sft_kl_supervised is None or not return_dict:
+            raise ValueError("Indexer KL training requires the packed Engine SFT input and dict output.")
+
+        # Reuse local query indices across all Indexers and checkpoint replay.
+        rows = sft_kl_supervised[0].nonzero(as_tuple=True)[0]
+        loss_fn = partial(indexer_attention_loss, supervised_rows=rows, kl_sum=self._indexer_kl_sum)
+        outputs = super().forward(*args, attention_loss=loss_fn, **kwargs)
+        numerator = outputs.auxiliary_loss_sum * coeff
+        if self.sequence_parallel is not None:
+            numerator = self.sequence_parallel.reduce_loss(numerator)
+        outputs.auxiliary_loss_sum = numerator
+        return outputs
+
+    def _freeze_fixed_parameters(self) -> None:
+        super()._freeze_fixed_parameters(freeze_indexer=not self.config.text_config.indexer_kl_loss_coeff)
 
     def on_materialized(self) -> None:
         text = self.config.text_config
@@ -295,7 +310,9 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             for layer_id in text.engram_layer_ids:
                 if self.layers[layer_id].engram.embed.weight.shard_sizes is None:
                     raise RuntimeError("Host Engram requires its BF16 source checkpoint rows.")
-            self.engram_hash.build(get_device_runtime().device)
+        if self.engram_hash is not None:
+            device = torch.device("cpu") if text.engram_host_offload else get_device_runtime().device
+            self.engram_hash.build(device, model_path=self.name_or_path)
         self._freeze_fixed_parameters()
 
     def validate_checkpoint_config(self, saved_config: dict[str, Any]) -> None:
@@ -304,8 +321,6 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
     def get_weight_converter(
         self, parallel_context: dict[str, Any], model_path: str,
     ) -> DeepseekV41WeightConverter:
-        if self.engram_hash is not None:
-            self.config._name_or_path = model_path
         return DeepseekV41WeightConverter(self, parallel_context, model_path)
 
     def get_lm_head(self) -> nn.Module:
@@ -325,6 +340,9 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
 
         spec = super().get_sequence_parallel_input_slicing_spec()
         sliced_inputs = (*spec.sliced_inputs, ("inputs_embeds", 1))
+        if self.engram_hash is not None:
+            # Preserve left context for Engram. Only the token embedding receives sliced IDs.
+            sliced_inputs = tuple(entry for entry in sliced_inputs if entry[0] != "input_ids")
         padded_inputs = spec.padded_inputs
         if self.config.text_config.indexer_kl_loss_coeff:
             sliced_inputs = (*sliced_inputs, ("sft_kl_supervised", -1))
@@ -341,45 +359,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         *,
         source_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        prepared = dict(super().on_prepare_inputs(inputs, source_inputs=source_inputs))
-        input_ids = prepared["input_ids"]
-        if input_ids.ndim != 2 or input_ids.shape[0] != 1:
-            raise ValueError("Packed DeepSeek V4.1 inputs must have one token row.")
-        cu_q = prepared["cu_seq_lens_q"]
-        cu_k = prepared.get("cu_seq_lens_k")
-        if any(
-            not isinstance(cu, torch.Tensor)
-            or cu.ndim != 1
-            or cu.numel() < 2
-            or cu.dtype != torch.int32
-            for cu in (cu_q, cu_k)
-        ):
-            raise ValueError("Packed query/key boundaries must be one-dimensional int32 tensors.")
-        if cu_q.device != cu_k.device or not torch.equal(cu_q, cu_k):
-            raise ValueError("Packed text SFT requires identical query/key boundaries.")
-        width = input_ids.shape[-1]
-        cu_q = cu_q.to(input_ids.device)
-        metadata = PackedAttentionMetadata.from_boundaries(cu_q, width)
-        max_length = int(cu_q.diff().max())
-        if any(prepared.get(key) != max_length for key in ("max_length_q", "max_length_k")):
-            raise ValueError("Packed maximum query/key length must match the longest sample.")
-        prepared["cu_seq_lens_q"] = prepared["cu_seq_lens_k"] = cu_q
-        segments = metadata.segment_ids
-        positions = metadata.position_ids
-        provided = prepared.get("position_ids")
-        if provided is None:
-            prepared["position_ids"] = positions
-        elif (
-            provided.shape != segments.shape
-            or provided.device != input_ids.device
-            or not torch.equal(provided.masked_fill(segments == 0, 0), positions)
-        ):
-            raise ValueError("Packed text position IDs must restart at each sample boundary.")
-        labels = prepared.get("labels")
-        if labels is not None and labels.shape != input_ids.shape:
-            raise ValueError("Packed labels must align with input_ids.")
-        if self.config.text_config.indexer_kl_loss_coeff:
-            if labels is None:
-                raise ValueError("Indexer KL requires packed SFT labels.")
-            prepared["sft_kl_supervised"] = supervised_queries(labels, segments)
-        return prepared
+        prepared = super().on_prepare_inputs(inputs, source_inputs=source_inputs)
+        indexer_kl = self.training and bool(self.config.text_config.indexer_kl_loss_coeff)
+        sp_size = self.sequence_parallel.size if self.sequence_parallel is not None else 1
+        return prepare_packed_inputs(prepared, indexer_kl=indexer_kl, sp_size=sp_size)

@@ -1,16 +1,19 @@
 """Exercise the model's one-time Indexer KL dependency gate on two Gloo ranks."""
 
+import sys
 from datetime import timedelta
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
-import sys
 
 import pytest
 import torch
 import torch.distributed as dist
 
 from torchturbo import EngineConfig
-from torchturbo.models.deepseek_v41 import DeepseekV41Config, TurboDeepseekV41ForCausalLM
+from torchturbo.models.deepseek_v41 import (
+    DeepseekV41Config,
+    TurboDeepseekV41ForCausalLM,
+)
 from torchturbo.ops import OpBinding, OpDispatcher, OpRegistry
 from torchturbo.ops.plugins import OpPluginSpec
 from torchturbo.ops.registry import registry
@@ -31,6 +34,7 @@ def _worker(rank, root):
             ("pad", "Host Engram"),
             ("short", "compress_ratios"),
             ("layout", "same decoder compress_ratios"),
+            ("reindex", "layer 2 requires an Indexer key source"),
             ("kl", "finite"),
             ("flag", "boolean"),
         ):
@@ -39,6 +43,11 @@ def _worker(rank, root):
                 "engram_num_embeddings": [67 + rank if fault == "rows" else 67],
                 "engram_head_dim": 4 + rank if fault == "width" else 4,
             }
+            if fault == "reindex":
+                text.update(
+                    num_hidden_layers=3, compress_ratios=[0, 2, 2],
+                    kv_source_layer_ids=[1], index_source_layer_ids=[1 + rank],
+                )
             config = DeepseekV41Config(text_config=text)
             config.text_config.engram_host_offload = not (rank and fault == "host")
             if rank and fault == "pad":
@@ -94,7 +103,7 @@ def _worker(rank, root):
                 patch("torchturbo.ops.ops._OPS", OpDispatcher(
                     device_runtime=NpuRuntime(), registry=local, plugin_specs=[OpPluginSpec("test", bindings)],
                 )),
-                patch("torchturbo.models.deepseek_v41.model.get_device_runtime",
+                patch("torchturbo.models.deepseek_v41.npu.get_device_runtime",
                       return_value=SimpleNamespace(turbo_device=TurboDevice.NPU)),
             ):
                 try:
@@ -110,9 +119,9 @@ def _worker(rank, root):
                 assert error is None, (fault, error)
             else:
                 expected = {
-                    "missing": ("RuntimeError", "npu_sli_kl_loss_grad_metadata"),
+                    "missing": ("RuntimeError", "op='sli_kl_loss'"),
                     "grad": ("RuntimeError", "op='sli_kl_loss'"),
-                    "import": ("RuntimeError", "npu_sli_kl_loss_grad_metadata"),
+                    "import": ("RuntimeError", "op='sli_kl_loss'"),
                     "config": ("ValueError", "index_head_dim=128"),
                     "mixed": ("ValueError", "same indexer_kl_loss_coeff"),
                     "coefficient": ("ValueError", "must be finite and non-negative"),

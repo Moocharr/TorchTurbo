@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 
 from torchturbo.runtime import TurboDevice
 
 from ...base import OpImpl, OpImplKind
 from ...registry import register_op
+from .lightning_indexer_v2 import _tnd_indexer_options
 
 
 @register_op(
@@ -30,11 +29,14 @@ class NpuSparseLightningIndexer(OpImpl):
 
     def __call__(
         self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int,
-        candidates: torch.Tensor, *, candidate_block_size: int, **kwargs: Any,
+        candidates: torch.Tensor, *, candidate_block_size: int,
+        cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
+        cmp_residual_k: torch.Tensor | None, cmp_ratio: int,
     ) -> torch.Tensor:
         from cann_ops_transformer import sparse_lightning_indexer
 
         indices, _ = sparse_lightning_indexer(
-            query, key, weights, topk, candidates, candidate_block_size=candidate_block_size, **kwargs,
+            query, key, weights, topk, candidates, candidate_block_size=candidate_block_size,
+            **_tnd_indexer_options(cu_seqlens_q, cu_seqlens_k, cmp_residual_k, cmp_ratio),
         )
         return indices

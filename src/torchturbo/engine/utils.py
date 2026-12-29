@@ -11,6 +11,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ..utils.flash_attn_utils import validate_packed_row
+
 _PEFT_PREFIX = "base_model.model."
 _BASE_LAYER_SEGMENT = ".base_layer."
 _DORA_MAGNITUDE_SEGMENT = ".lora_magnitude_vector."
@@ -146,13 +148,14 @@ def assert_packed_inputs(inputs: dict[str, Any]) -> None:
     retain model-specific coordinates, with explicit self-attention boundaries.
     """
     input_ids = inputs["input_ids"]
-    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
-        raise ValueError("Packed input_ids must have shape [1, sequence_length].")
     if input_ids.device.type != "cpu":
         raise ValueError("Packed inputs must be checked on the CPU before device transfer.")
     if inputs.get("attention_mask") is not None:
         raise ValueError("Packed inputs must provide cu/max without attention_mask.")
 
+    if any(inputs[key].device.type != "cpu" for key in ("cu_seq_lens_q", "cu_seq_lens_k")):
+        raise ValueError("Packed cu_seq_lens_q/k must be CPU tensors.")
+    cu_q = validate_packed_row(inputs)
     seq_len = input_ids.shape[-1]
     # Collators compute positions per row, running the model's own mRoPE
     # function for multimodal batches. Deriving them after flattening would
@@ -165,23 +168,6 @@ def assert_packed_inputs(inputs: dict[str, Any]) -> None:
     if position_ids.ndim not in (2, 3) or position_ids.shape[-2:] != (1, seq_len):
         raise ValueError("Packed position_ids must align with the single input row.")
 
-    cu_q = inputs["cu_seq_lens_q"]
-    cu_k = inputs["cu_seq_lens_k"]
-    for cu in (cu_q, cu_k):
-        if cu.device.type != "cpu" or cu.dtype != torch.int32:
-            raise ValueError("Packed cu_seq_lens_q/k must be CPU int32 tensors.")
-        if cu.ndim != 1 or cu.numel() < 2:
-            raise ValueError("Packed cu_seq_lens_q/k must contain sample boundaries.")
-    if not torch.equal(cu_q, cu_k):
-        raise ValueError("Packed SFT requires identical query and key boundaries.")
-    lengths = cu_q.diff()
-    if cu_q[0] != 0 or torch.any(lengths <= 0) or cu_q[-1] > seq_len:
-        raise ValueError("Packed cu must start at zero and increase within the input length.")
-    max_length = int(lengths.max())
-    for key in ("max_length_q", "max_length_k"):
-        if not isinstance(inputs[key], int) or inputs[key] != max_length:
-            raise ValueError(f"{key} must be the longest packed sample length as an int.")
-
     text_positions = inputs.get("text_position_ids")
     if text_positions is None and position_ids.ndim == 2:
         text_positions = position_ids
@@ -192,10 +178,6 @@ def assert_packed_inputs(inputs: dict[str, Any]) -> None:
         starts = torch.nonzero(valid_positions == 0, as_tuple=True)[0]
         if not torch.equal(starts, cu_q[:-1].long()):
             raise ValueError("Packed text position resets must match cu sample boundaries.")
-
-    labels = inputs.get("labels")
-    if labels is not None and labels.shape != input_ids.shape:
-        raise ValueError("Packed labels must align with input_ids.")
 
 
 def strip_peft_prefix(name: str) -> str:

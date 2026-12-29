@@ -2,12 +2,18 @@
 
 import hashlib
 import math
-from typing import Optional
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
+
+from ...utils.flash_attn_utils import cu_seqlens_to_segment_ids
+
+if TYPE_CHECKING:
+    from .model import TurboDeepseekV41ForCausalLM
+    from .packed_metadata import PackedAttentionMetadata
 
 
 def _is_prime(n: int) -> bool:
@@ -146,7 +152,7 @@ class NgramHashState(nn.Module):
         self.register_buffer("primes", None, persistent=False)
         self.register_buffer("offsets", None, persistent=False)
 
-    def build(self, device: torch.device, model_path: Optional[str] = None):
+    def build(self, device: torch.device, model_path: str | None = None) -> None:
         if self.token_map is not None:
             return
         from transformers import AutoTokenizer
@@ -167,8 +173,7 @@ class NgramHashState(nn.Module):
                 f"rehashed. Check the tokenizer against the checkpoint."
             )
 
-        if self._top_config.text_config.engram_host_offload:
-            self._top_config.text_config.engram_token_map_digest = token_map_digest(token_map)
+        self._top_config.text_config.engram_token_map_digest = token_map_digest(token_map)
 
         # Layout validation (FSDPTurbo reference): layer ids must be unique
         # and the tables must cover every prime bucket range.
@@ -200,6 +205,24 @@ class NgramHashState(nn.Module):
         self.multipliers = multipliers.to(device)
         self.primes = primes.to(device)
         self.offsets = torch.tensor(offsets, dtype=torch.int64).to(device)
+
+    def hash_shard(
+        self, input_ids: torch.Tensor, metadata: "PackedAttentionMetadata", rows: slice, *, on_cpu: bool = False,
+    ) -> torch.Tensor:
+        """Hash the local rows with just enough left context for the longest n-gram."""
+        start = max(0, rows.start - (self.max_ngram_size - 1))
+        tokens = input_ids[:, start:rows.stop]
+        segments = metadata.segment_ids[:, start:rows.stop]
+        if on_cpu:
+            tokens = tokens.cpu()
+            if metadata.cu_seqlens is None:
+                segments = segments.cpu()
+            else:
+                # Keep the final boundary before the SP alignment tail.
+                cu = metadata.layout_source.cpu_cu_seqlens
+                local_cu = (cu - start).clamp(0, tokens.size(1))
+                segments = cu_seqlens_to_segment_ids(local_cu, tokens.size(1))
+        return self(tokens, segments)[:, rows.start - start:]
 
     def forward(
         self,
@@ -239,6 +262,27 @@ class NgramHashState(nn.Module):
         return hash_cols + self.offsets
 
 
+class EngramRows(NamedTuple):
+    """Frozen host embeddings for one layer on the local sequence shard."""
+
+    memory: torch.Tensor
+
+
+def prefetch_host_engram(
+    model: "TurboDeepseekV41ForCausalLM",
+    input_ids: torch.Tensor,
+    metadata: "PackedAttentionMetadata",
+    rows: slice,
+) -> tuple[EngramRows, ...]:
+    """Gather frozen rows once before the checkpointed decoder layers."""
+    hasher = model.engram_hash
+    hashes = hasher.hash_shard(input_ids, metadata, rows, on_cpu=True)
+    return tuple(
+        EngramRows(model.layers[layer_id].engram.embed(ids).flatten(-2).to(input_ids.device))
+        for layer_id, ids in zip(hasher.layer_ids, hashes.unbind(dim=2), strict=True)
+    )
+
+
 class DeepseekV41Engram(nn.Module):
     """Gated n-gram lookup with a frozen table and trainable projections."""
 
@@ -260,10 +304,12 @@ class DeepseekV41Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(self.hc_mult, self.dim))
         self.k_weight = nn.Parameter(torch.ones(self.hc_mult, self.dim))
 
-    def forward(self, x: torch.Tensor, hash_ids: torch.Tensor) -> torch.Tensor:
-        """x: [b, s, hc, dim]; hash_ids: [b, s, n_hash_cols]."""
-        rows = self.embed(hash_ids.to(self.embed.weight.device))
-        memory = rows.to(hash_ids.device).flatten(-2).to(x.dtype)
+    def forward(self, x: torch.Tensor, inputs: torch.Tensor | EngramRows) -> torch.Tensor:
+        if isinstance(inputs, EngramRows):
+            memory = inputs.memory
+        else:
+            memory = self.embed(inputs).flatten(-2)
+        memory = memory.to(x.dtype)
         # Host offload keeps FP32 master parameters. Match the inference
         # GEMM dtype instead of using the NPU's mixed BF16/FP32 linear path.
         kv = F.linear(memory, self.wkv.weight.to(memory.dtype))

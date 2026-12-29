@@ -9,6 +9,29 @@ from torchturbo.engine.checkpoint.layout import HF_MODEL_DIR
 from .test_native import packed_batch
 
 
+@pytest.mark.parametrize("stale_path", [False, True])
+def test_engram_uses_build_path_without_weights(config, model_path, tmp_path, monkeypatch, stale_path):
+    import sys
+
+    import torch.distributed as dist
+
+    from torchturbo.engine import TorchTurboEngine
+    from torchturbo.engine.config import EngineConfig
+
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("The CPU Engine case requires Gloo and real FSDP2.")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    dist.init_process_group("gloo", init_method=(tmp_path / "init").as_uri(), rank=0, world_size=1)
+    try:
+        config.name_or_path = str(tmp_path / "stale") if stale_path else ""
+        model = TorchTurboEngine(EngineConfig()).build_model(
+            str(model_path), init_kwargs={"config": config}, load_weights=False,
+        )
+        assert model.engram_hash.token_map.numel() == config.text_config.vocab_size
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_engine_sp1_training_and_hf_conversion(
@@ -216,25 +239,35 @@ def test_dcp_fresh_process_resume(model, model_path, tmp_path):
     _assert_training_exports(tmp_path, "continuous", "resume", atol=0, rtol=0)
 
 
-def test_bf16_engine_preserves_decoder_side_input(model, model_path, tmp_path, monkeypatch):
+def test_bf16_engine_preserves_decoder_side_input(config, model_path, tmp_path, monkeypatch):
     import sys
 
     import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
 
     from torchturbo.engine import TorchTurboEngine
     from torchturbo.engine.config import EngineConfig, MixedPrecisionPolicy
+    from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import (
+        DeepseekV41VisionConfig,
+    )
 
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("BF16 Engine validation requires real FSDP2 and Gloo.")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'bf16'}", rank=0, world_size=1)
     try:
-        model.save_pretrained(model_path, max_shard_size="1KB")
+        config.vision_config = DeepseekV41VisionConfig(
+            num_hidden_layers=1, hidden_size=16, num_attention_heads=2, intermediate_size=16, patch_size=2,
+        )
+        torch.manual_seed(1806)
+        AutoModelForCausalLM.from_config(config).save_pretrained(model_path, max_shard_size="8KB")
         engine = TorchTurboEngine(EngineConfig(mixed_precision=MixedPrecisionPolicy.BF16))
         model = engine.prepare_model(str(model_path))
         observed = []
 
         def capture(_layer, args):
+            assert isinstance(model.vision.patch_embed.proj.weight, DTensor)
+            assert isinstance(model.aligner.w1.weight, DTensor)
             observed.append((args[0].dtype, args[1].detach().clone()))
 
         with model.layers[2].register_forward_pre_hook(capture):
@@ -325,16 +358,13 @@ def test_bf16_head_projection_matches_chunked_loss(model, model_path, tmp_path, 
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_router_correction_bias_changes_selection_only(config, monkeypatch, dtype):
+def test_router_correction_bias_changes_selection_only(config, planned_moe, dtype):
     from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41MoE
-    from torchturbo.models.deepseek_v41.parallel_plan import replace_moe
 
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     text = config.text_config
     text.num_experts_per_tok = 1
     native = DeepseekV41MoE(text, layer_idx=0, vision_enabled=False)
-    router = replace_moe(native, config, {"ep_size": 1, "ep_group": None}).router
+    router = planned_moe(native).router
     with torch.no_grad():
         native.gate.weight[0].fill_(0.5)
         native.gate.weight[1].fill_(-0.5)
@@ -360,18 +390,15 @@ def test_router_correction_bias_changes_selection_only(config, monkeypatch, dtyp
 
 
 @pytest.mark.parametrize("scoring,normalize", [("sqrtsoftplus", True), ("sigmoid", True), ("softmax", False)])
-def test_public_router_preserves_expert_weights_and_gradients(config, monkeypatch, scoring, normalize):
+def test_public_router_preserves_expert_weights_and_gradients(config, planned_moe, scoring, normalize):
     from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41MoE
-    from torchturbo.models.deepseek_v41.parallel_plan import replace_moe
     from torchturbo.models.modules.moe.router import TopKRouter
 
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     text = config.text_config
     text.n_routed_experts = 3
     text.scoring_func, text.norm_topk_prob = scoring, normalize
     native = DeepseekV41MoE(text, layer_idx=0, vision_enabled=False)
-    layer = replace_moe(native, config, {"ep_size": 1, "ep_group": None})
+    layer = planned_moe(native)
     assert type(layer.router) is TopKRouter
     assert layer.shared_experts is native.shared_experts
     layer.router.expert_bias.copy_(torch.tensor([0., -5., 5.]))

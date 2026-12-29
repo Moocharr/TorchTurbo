@@ -1,16 +1,20 @@
 """CANN MLA forward/backward against the locked Native attention path."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41TextConfig
+from torchturbo.models.deepseek_v41.attention import packed_sparse_attention
+from torchturbo.models.deepseek_v41.configuration_deepseek_v41 import (
+    DeepseekV41TextConfig,
+)
 from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41InnerAttentionOps,
     get_window_topk_idxs,
 )
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
-from torchturbo.models.deepseek_v41.npu import packed_sparse_attention
 from torchturbo.ops import get_or_create_ops
 from torchturbo.runtime import TurboDevice, get_device_runtime
 
@@ -48,23 +52,23 @@ def test_packed_attention_query_shards(ratio, sp_size):
             offset += count
         indices = torch.tensor([rows], device=device, dtype=torch.int32)
 
-    eager = DeepseekV41InnerAttentionOps(
-        DeepseekV41TextConfig(num_hidden_layers=1, head_dim=512, compress_ratios=[ratio]), 0,
-    )
-    window = get_window_topk_idxs(128, 1, width, q.device, metadata.segment_ids)
+    config = DeepseekV41TextConfig(num_hidden_layers=1, head_dim=512, compress_ratios=[ratio])
+    eager = DeepseekV41InnerAttentionOps(config, 0)
+    window = get_window_topk_idxs(config.sliding_window, 1, width, q.device, metadata.segment_ids)
     reference = eager(q, kv, window, compressed, indices, sinks)
     if compressed is not None:
         reference = reference + eager(q * 0.7, kv * 0.8, window, compressed, indices.flip(-1), sinks)
     outputs = []
     for rank in range(sp_size):
         span = metadata.query_shard(sp_size, rank).token_slice
+        local = replace(metadata, query_start=span.start)
         picks = indices[:, span] if indices is not None else None
-        args = (q[:, span], kv, compressed, picks, sinks, 512 ** -0.5, ratio, metadata, rank)
-        output = checkpoint(packed_sparse_attention, *args, use_reentrant=False)
+        args = (q[:, span], kv, compressed, picks, sinks, 512 ** -0.5, ratio, local)
+        output = checkpoint(packed_sparse_attention, *args, window_size=config.sliding_window, use_reentrant=False)
         if compressed is not None:
             output = output + packed_sparse_attention(
                 q[:, span] * 0.7, kv * 0.8, compressed, picks.flip(-1), sinks,
-                512 ** -0.5, ratio, metadata, rank,
+                512 ** -0.5, ratio, local, window_size=config.sliding_window,
             )
         outputs.append(output)
     actual = torch.cat(outputs, dim=1)

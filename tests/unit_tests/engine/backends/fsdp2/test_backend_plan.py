@@ -857,13 +857,12 @@ def test_tail_unit_skips_modules_inside_explicit_parent(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(("precision", "cast", "keep_fp32", "merge"), [
-    ("no", None, None, True),
-    ("bf16", None, None, True),
-    ("bf16", False, None, False),
-    ("bf16", None, True, False),
+@pytest.mark.parametrize(("precision", "cast", "merge"), [
+    ("no", None, True),
+    ("bf16", None, True),
+    ("bf16", False, False),
 ])
-def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch, precision, cast, keep_fp32, merge):
+def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch, precision, cast, merge):
     calls = []
 
     def fake_fully_shard(module, mesh, **kwargs):
@@ -890,9 +889,7 @@ def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch, precision,
     model.get_output_embeddings = lambda: model.lm_head
 
     plan = FSDPParallelPlan(
-        plan={"lm_head": FSDPPlanSpec(
-            standalone_world_shard=True, cast_forward_inputs=cast, keep_fp32_params=keep_fp32,
-        )}
+        plan={"lm_head": FSDPPlanSpec(standalone_world_shard=True, cast_forward_inputs=cast)}
     )
     backend._shard_model(model, resolve_plan(model, plan))
 
@@ -907,8 +904,8 @@ def test_explicit_output_embedding_merges_with_tail_norm(monkeypatch, precision,
         assert norm_reshard is head_reshard is False
         assert norm_policy.param_dtype is torch.bfloat16
         assert norm_policy.cast_forward_inputs is True
-        assert head_policy.param_dtype is (torch.float32 if keep_fp32 else torch.bfloat16)
-        assert head_policy.cast_forward_inputs is (cast is not False)
+        assert head_policy.param_dtype is torch.bfloat16
+        assert head_policy.cast_forward_inputs is False
 
 
 @pytest.mark.parametrize("explicit_output_unit", [False, True])

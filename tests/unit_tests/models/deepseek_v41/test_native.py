@@ -2,6 +2,7 @@
 
 import copy
 from contextlib import ExitStack
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -24,6 +25,21 @@ def packed_batch(tail=False):
         "cu_seq_lens_q": cu, "cu_seq_lens_k": cu,
         "max_length_q": 5, "max_length_k": 5,
     }
+
+
+def test_packed_kl_supervision_only_in_training(config):
+    config.text_config.indexer_kl_loss_coeff = 0.25
+    model = TurboDeepseekV41ForCausalLM(config).eval()
+    batch = packed_batch()
+    assert "sft_kl_supervised" not in model.on_prepare_inputs(batch)
+    labels = batch.pop("labels")
+    with torch.no_grad():
+        outputs = model(**model.on_prepare_inputs(batch))
+    assert outputs.auxiliary_loss_sum is None
+    model.train()
+    with pytest.raises(ValueError, match="requires packed SFT labels"):
+        model.on_prepare_inputs(batch)
+    assert "sft_kl_supervised" in model.on_prepare_inputs(dict(batch, labels=labels))
 
 
 def test_registration_and_hf_round_trip(model, model_path):
@@ -111,7 +127,7 @@ def test_sp1_packing_matches_samples_and_updates(model):
         assert not torch.equal(model.get_parameter(name), original[name]), name
 
 
-@pytest.mark.parametrize("invalid", ["query-key", "positions", "length", "mask"])
+@pytest.mark.parametrize("invalid", ["query-key", "positions", "length", "length-type", "mask"])
 def test_rejects_invalid_packing(model, invalid):
     batch = packed_batch()
     if invalid == "query-key":
@@ -120,6 +136,8 @@ def test_rejects_invalid_packing(model, invalid):
         batch["position_ids"] = torch.arange(8).unsqueeze(0)
     elif invalid == "length":
         batch["max_length_q"] = 8
+    elif invalid == "length-type":
+        batch["max_length_k"] = 5.0
     else:
         batch["attention_mask"] = torch.ones_like(batch["input_ids"])
     with pytest.raises(ValueError):
@@ -218,7 +236,10 @@ def test_shared_kv_replay_and_consumer_gradients(config, kwargs):
             with ExitStack() as hooks:
                 for layer in model.layers:
                     hooks.enter_context(layer.register_forward_hook(observe))
-                output = model(**inputs)
+                with patch("torch.polar", wraps=torch.polar) as polar:
+                    output = model(**inputs)
+                    # Two local phase tables and one block table per KV source.
+                    assert polar.call_count == 2 + len(text.kv_source_layer_ids)
             output.loss.backward()
 
         source, reindex, consumer, next_source = states[1:5]

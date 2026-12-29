@@ -1,10 +1,8 @@
 """Native DeepSeek V4.1 FSDP2 plan."""
 
 import torch
-import torch.nn.functional as F
 from torch.distributed.tensor import Shard
 
-from ...ops import ops
 from ...parallel import FSDPParallelPlan, FSDPPlacementSpec, FSDPPlanSpec
 from ..modules.moe.config_converter import get_base_moe_config
 from ..modules.moe.experts import GroupedMLP
@@ -17,7 +15,9 @@ from .modeling_deepseek_v41 import DeepseekV41MoE
 def replace_moe(
     original_module: DeepseekV41MoE,
     hf_config: DeepseekV41Config,
+    sp_info: dict,
     ep_info: dict,
+    moe_submodules: MoESubmodules,
     **kwargs,
 ) -> MoELayer:
     text = hf_config.text_config
@@ -35,15 +35,11 @@ def replace_moe(
     moe = MoELayer(
         config=config,
         ep_group=ep_info["ep_group"],
-        submodules=MoESubmodules(experts=ModuleSpec(module=GroupedMLP)),
+        submodules=moe_submodules,
+        sp_group=sp_info["sp_group"],
         layer_number=original_module.layer_idx,
     )
 
-    # Apply the expert probabilities before rounding the FP32 activation for FC2.
-    def fp32_activation(x, limit=text.swiglu_limit):
-        return ops.gated_activation(x.float(), activation_func=F.silu, limit=limit)
-
-    moe.experts.activation_func = fp32_activation
     if original_module.gate.bias_vl is not None:
         moe.router.register_buffer("expert_bias_vl", original_module.gate.bias_vl.detach())
     moe.shared_experts = original_module.shared_experts
@@ -51,6 +47,9 @@ def replace_moe(
 
 
 def get_parallel_plan() -> FSDPParallelPlan:
+    moe_submodules = MoESubmodules(
+        experts=ModuleSpec(module=GroupedMLP, params={"activation_in_fp32": True}),
+    )
     fp32_parameters = (
         "hc_attn_fn", "hc_attn_base", "hc_attn_scale",
         "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
@@ -64,12 +63,18 @@ def get_parallel_plan() -> FSDPParallelPlan:
                 activation_checkpoint=True,
                 cast_forward_inputs=False,
             ),
-            "layers.*.ffn": FSDPPlanSpec(replace_module=replace_moe),
+            "layers.*.ffn": FSDPPlanSpec(
+                replace_module=replace_moe,
+                module_kwargs={"moe_submodules": moe_submodules},
+            ),
             "layers.*.ffn.experts": FSDPPlanSpec(
                 placement=FSDPPlacementSpec(Shard(0), "edp"),
             ),
             # Engram runs before the decoder boundary so it needs its own unit.
             "layers.*.engram": FSDPPlanSpec(standalone_world_shard=True, activation_checkpoint=True),
+            # Keep frozen vision weights out of the root all-gather during text SFT.
+            "vision": FSDPPlanSpec(standalone_world_shard=True),
+            "aligner": FSDPPlanSpec(standalone_world_shard=True),
             **{f"**.{name}": FSDPPlanSpec(no_shard=True) for name in fp32_parameters},
         },
         sp_size=1,

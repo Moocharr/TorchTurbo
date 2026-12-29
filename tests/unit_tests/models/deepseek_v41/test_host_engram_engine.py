@@ -101,7 +101,7 @@ def test_host_resume_checks_ordered_token_map(tmp_path, framework):
 
     text = {
         "engram_host_offload": True, "train_engram": False, "indexer_kl_loss_coeff": 0,
-        "engram_token_map_digest": token_map_digest(mapping),
+        "engram_layer_ids": [1], "engram_num_embeddings": [67], "engram_token_map_digest": token_map_digest(mapping),
     }
     save_metadata({"schema_version": SCHEMA_VERSION, "model_config": {"text_config": text}}, str(tmp_path))
     launcher = Path(__file__).parents[4] / "scripts/runs/deepseek_v41" / f"{framework}_text_sft.sh"
@@ -117,7 +117,7 @@ def test_host_resume_checks_ordered_token_map(tmp_path, framework):
     assert result.returncode != 0 and "indexer_kl_loss_coeff conflicts" in result.stderr
     DeepseekV41Config(text_config={**text, "engram_pad_token_id": 1}).save_pretrained(model)
     result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60, check=False)
-    assert result.returncode != 0 and "Host Engram layout conflicts" in result.stderr
+    assert result.returncode != 0 and "Engram layout conflicts" in result.stderr
     DeepseekV41Config(text_config=text).save_pretrained(model)
     changed.save_pretrained(model)
     result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60, check=False)
@@ -133,7 +133,8 @@ def test_trainable_table_setting_is_rejected(config):
             pytest.fail("Trainable table requests must not silently freeze the table")
 
 
-def test_host_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("host_offload", [False, True])
+def test_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch, host_offload):
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     monkeypatch.setattr(
@@ -143,7 +144,7 @@ def test_host_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch):
     source = tmp_path / "source"
     make_fixture(source)
     config = DeepseekV41Config.from_pretrained(source)
-    config.text_config.engram_host_offload = True
+    config.text_config.engram_host_offload = host_offload
     config.save_pretrained(source)
     original = (source / "config.json").read_bytes()
     dist.init_process_group("gloo", init_method=(tmp_path / "pg").as_uri(), rank=0, world_size=1)
@@ -152,7 +153,7 @@ def test_host_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch):
         model = engine.prepare_model(str(source))
         table = model.layers[1].engram.embed
         assert isinstance(table, torch.nn.Embedding) and not model.config.text_config.train_engram
-        assert isinstance(table.weight, NodeSharedCPUResidentParameter)
+        assert isinstance(table.weight, NodeSharedCPUResidentParameter) == host_offload
         checkpoint = str(tmp_path / "native")
         engine.save_model(model, checkpoint, format=CheckpointFormat.NATIVE)
         metadata = load_metadata(checkpoint)
@@ -167,11 +168,19 @@ def test_host_engram_hf_round_trip_and_source_checks(tmp_path, monkeypatch):
         save_metadata(metadata, checkpoint)
         with pytest.raises(ValueError, match="Engram token map mismatch"):
             engine.load_from_checkpoint(model, checkpoint)
-        assert torch.all(table.weight == -1)
+        assert torch.all(_local(table.weight) == -1)
         del saved["text_config"]["engram_token_map_digest"]
+        saved["text_config"]["engram_vocab_size"] = 19
+        save_metadata(metadata, checkpoint)
+        with pytest.raises(ValueError, match="Engram layout conflicts"):
+            engine.load_from_checkpoint(model, checkpoint)
+        assert torch.all(_local(table.weight) == -1)
+        saved["text_config"]["engram_vocab_size"] = config.text_config.engram_vocab_size
         save_metadata(metadata, checkpoint)
         engine.load_from_checkpoint(model, checkpoint)
-        torch.testing.assert_close(table.weight, _tensor(source, TABLE), atol=0, rtol=0)
+        torch.testing.assert_close(_local(table.weight), _tensor(source, TABLE), atol=0, rtol=0, check_dtype=host_offload)
+        if not host_offload:
+            return
 
         engine.save_model(model, str(tmp_path / "export"), format=CheckpointFormat.HF)
         exported = tmp_path / "export" / HF_MODEL_DIR
@@ -223,6 +232,7 @@ def exercise_engine(
     assert isinstance(table, torch.nn.Embedding)
     assert not table.weight.requires_grad
     if mode != "native":
+        assert model.engram_hash.token_map.device.type == "cpu"
         assert table.weight.device.type == "cpu" and table.weight.dtype == torch.bfloat16
         assert isinstance(table.weight, NodeSharedCPUResidentParameter)
         assert table.weight.is_shared() and table.weight.shard_sizes == (67,)
@@ -238,6 +248,8 @@ def exercise_engine(
         engine.load_optimizer_and_scheduler(model, optimizer, scheduler, checkpoint)
         torch.testing.assert_close(table.weight, original, atol=0, rtol=0)
         assert scheduler.last_epoch == 2
+    lookups = []
+    table.register_forward_pre_hook(lambda _, args: lookups.append(args[0].shape[:2]))
     step_evidence = {}
     for step in (range(2, 3) if mode == "resume" else range(3)):
         optimizer.zero_grad(set_to_none=True)
@@ -248,6 +260,9 @@ def exercise_engine(
             "max_length_q": 5, "max_length_k": 5,
         }, return_outputs=True)
         loss.backward()
+        if mode != "native":
+            assert lookups == [ids.shape]
+        lookups.clear()
         engine.clip_grad_norm_(model.parameters(), max_norm=1e6)
         projections = [engram.get_parameter(name) for name in PROJECTIONS]
         assert all(p.requires_grad and p.grad is not None and torch.isfinite(_local(p.grad)).all() for p in projections)

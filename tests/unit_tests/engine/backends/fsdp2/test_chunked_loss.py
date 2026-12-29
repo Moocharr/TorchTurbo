@@ -66,6 +66,8 @@ class _CountingLinear(nn.Linear):
 class _ContractOutput(ModelOutput):
     logits: torch.Tensor | None = None
     mtp_logits: list[torch.Tensor] | None = None
+    aux_loss: torch.Tensor | None = None
+    auxiliary_loss_sum: torch.Tensor | None = None
 
 
 class _ContractModel(TurboModel, nn.Module):
@@ -620,6 +622,7 @@ def test_auxiliary_sum_uses_main_ce_denominator(chunked, monkeypatch):
             outputs = super().forward(*args, **kwargs)
             outputs.aux_loss = torch.tensor(5.0)  # Router metrics are not token loss sums.
             outputs.auxiliary_loss_sum = self.scale.square()
+            outputs.extra_metric = self.scale.detach()
             return outputs
 
     model = AuxiliaryModel()
@@ -637,6 +640,10 @@ def test_auxiliary_sum_uses_main_ce_denominator(chunked, monkeypatch):
     loss, outputs = backend.compute_loss(model, _batch(), return_outputs=True)
     assert len(prepared) == 1
     assert outputs.auxiliary_loss_sum is None
+    assert "auxiliary_loss_sum" not in outputs
+    assert outputs["logits"] is outputs.logits
+    assert (outputs.logits is None) == chunked
+    assert outputs.extra_metric.item() == 2.0
     assert outputs.aux_loss.item() == 5.0
     torch.testing.assert_close(loss.detach(), outputs.main_loss + 4.0 / 3)
     loss.backward()

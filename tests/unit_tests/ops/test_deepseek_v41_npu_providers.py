@@ -3,13 +3,14 @@
 import importlib
 import math
 import sys
-from types import ModuleType, SimpleNamespace
+from dataclasses import replace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
-from torchturbo.models.deepseek_v41 import npu
-from torchturbo.models.deepseek_v41.npu import SequenceParallelContext
+from torchturbo.models.deepseek_v41 import attention, npu
+from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41RMSNorm
 from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
 from torchturbo.ops import OpDispatcher, OpPolicy, ops
 from torchturbo.ops.registry import registry
@@ -90,10 +91,17 @@ def test_indexer_source_consumer_and_plain_packed_offsets(vendor, monkeypatch, w
     indices = torch.zeros(4, 1, 1, dtype=torch.int32)
     pool = torch.arange(8).view(2, 4).T
 
-    def indexer(q, k, w, topk, *, candidate_topk_blocks=None, **kwargs):
-        assert q.dtype == k.dtype == torch.bfloat16 and w.dtype == torch.float32
+    def check_layout(kwargs):
         assert kwargs["cu_seqlens_q"].tolist() == [0, 2, 4]
         assert kwargs["cu_seqlens_k"].tolist() == [0, 1, 2]
+        assert kwargs["cmp_residual_k"].tolist() == [0, 0] and kwargs["cmp_ratio"] == 2
+        assert kwargs["layout_q"] == kwargs["layout_k"] == "TND"
+        assert kwargs["mask_mode"] == 3 and kwargs["max_seqlen_q"] == -1
+
+    def indexer(q, k, w, topk, *, candidate_topk_blocks=None, **kwargs):
+        assert q.dtype == k.dtype == torch.bfloat16 and w.dtype == torch.float32
+        assert [t.data_ptr() for t in (q, w, k)] == [t.data_ptr() for t in inputs[1:]]
+        check_layout(kwargs)
         if candidate_topk_blocks is None:
             assert kwargs["return_value"] == 0
             return indices, None
@@ -101,6 +109,7 @@ def test_indexer_source_consumer_and_plain_packed_offsets(vendor, monkeypatch, w
         return indices, None, pool, None
 
     def sparse(q, k, w, topk, candidates, **kwargs):
+        check_layout(kwargs)
         assert candidates.is_contiguous() and torch.equal(candidates, pool)
         assert kwargs["candidate_block_size"] == 8
         return indices, None
@@ -115,17 +124,19 @@ def test_indexer_source_consumer_and_plain_packed_offsets(vendor, monkeypatch, w
     with pytest.raises(RuntimeError, match="policy=native"):
         native.get_impl("lightning_indexer_v2")
     index = SimpleNamespace(
-        sequence_parallel=SequenceParallelContext(None, 1, 0), compress_ratio=2, index_topk=1,
+        compress_ratio=2, index_topk=1,
         candidate_source_ratio=2, candidate_topk_blocks=64, candidate_block_size=8, is_candidate_source=True,
     )
-    inputs = (index, torch.ones(1, 4, 1, 2), torch.ones(1, 4, 1), torch.ones(1, 2, 2))
+    inputs = (index, torch.ones(1, 4, 1, 2, dtype=torch.bfloat16), torch.ones(1, 4, 1),
+              torch.ones(1, 2, 2, dtype=torch.bfloat16))
     metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 2, 4], dtype=torch.int32), 4)
-    picks, candidates = npu.select_indexer_blocks(*inputs, None, metadata)
+    picks, candidates = attention.select_indexer_blocks(*inputs, None, metadata)
+    assert picks.dtype == torch.int32
     assert picks.flatten().tolist() == [-1, 0, -1, 1]
     assert torch.equal(candidates, pool)
     index.is_candidate_source = False
     for source in (candidates, None):
-        selected, unused = npu.select_indexer_blocks(*inputs, source, metadata)
+        selected, unused = attention.select_indexer_blocks(*inputs, source, metadata)
         assert torch.equal(selected, picks) and unused is None
 
 
@@ -138,15 +149,46 @@ def test_sharded_indexer_uses_local_queries_and_visible_key_prefixes(monkeypatch
         assert kwargs["cmp_residual_k"].tolist() == [1, 0]
         return torch.tensor([[[1]], [[0]], [[0]]], dtype=torch.int32), None
 
-    monkeypatch.setattr(npu, "ops", SimpleNamespace(lightning_indexer_v2=score))
+    monkeypatch.setattr(attention, "ops", SimpleNamespace(lightning_indexer_v2=score))
     index = SimpleNamespace(
-        sequence_parallel=SequenceParallelContext(None, 3, 1), compress_ratio=2, index_topk=1,
+        compress_ratio=2, index_topk=1,
         candidate_block_size=8, is_candidate_source=False,
     )
     metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 5, 6, 11], dtype=torch.int32), 12)
+    metadata = replace(metadata, query_start=4)
     q, k = torch.arange(4, 8).view(1, 4, 1, 1), torch.arange(4).view(1, 4, 1)
-    picks, _ = npu.select_indexer_blocks(index, q, q.squeeze(-1), k, None, metadata)
+    picks, _ = attention.select_indexer_blocks(index, q, q.squeeze(-1), k, None, metadata)
+    assert picks.dtype == torch.int32
     assert picks.flatten().tolist() == [1, -1, -1, 2]
+
+
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_sparse_mla_provider_makes_backward_input_contiguous(vendor, monkeypatch, precomputed):
+    lengths = []
+
+    def metadata(*args, **kwargs):
+        lengths.append((kwargs["max_seqlen_q"], kwargs["max_seqlen_ori_kv"], kwargs["max_seqlen_cmp_kv"]))
+
+    def backward(q, grad, *args, ori_kv, **kwargs):
+        assert grad.is_contiguous()
+        return grad, torch.zeros_like(ori_kv), None, None, None, None
+
+    vendor.sparse_flash_mla_metadata = vendor.sparse_flash_mla_grad_metadata = metadata
+    vendor.sparse_flash_mla = lambda q, **kw: (q.clone(), q.new_zeros(q.shape[:2]))
+    vendor.sparse_flash_mla_grad = backward
+    dispatcher = _dispatch(monkeypatch, "sparse_flash_mla")
+    q = torch.randn(3, 2, 8, requires_grad=True)
+    cu = torch.tensor([0, 1, 3], dtype=torch.int32)
+    if precomputed:
+        provider = importlib.import_module("torchturbo.ops.providers.npu.sparse_flash_mla")
+        monkeypatch.setattr(provider, "_max_seqlens", lambda *args: pytest.fail("unexpected length readback"))
+    output = dispatcher.sparse_flash_mla(
+        q, q[:, :1], None, None, None, torch.zeros(2), 1.0, 1, 127, 0,
+        cu_seq_lens_q=cu, cu_seq_lens_ori_kv=cu, max_seqlens=(2, 2, 0) if precomputed else None,
+    )
+    grad = torch.randn(2, 3, 8).transpose(0, 1)
+    torch.testing.assert_close(torch.autograd.grad(output, q, grad)[0], grad)
+    assert lengths == [(2, 2, 0)] * 2
 
 
 def test_compressor_packed_pages_casts_and_norm(vendor, monkeypatch):
@@ -169,12 +211,13 @@ def test_compressor_packed_pages_casts_and_norm(vendor, monkeypatch):
     dispatcher = _dispatch(monkeypatch, "rms_norm")
     model = SimpleNamespace(
         compress_ratio=2, head_dim=2, wkv=torch.nn.Linear(1024, 2), wgate=torch.nn.Linear(1024, 2),
-        norm=SimpleNamespace(weight=torch.ones(2, requires_grad=True), variance_epsilon=1e-6),
+        norm=DeepseekV41RMSNorm(2, eps=1e-6),
     )
+    model.norm.forward = MethodType(npu._fused_rms_norm, model.norm)
     x = torch.ones(1, 6, 1024, dtype=torch.bfloat16, requires_grad=True)
     assert dispatcher.get_impl("compressor").op_spec().impl_name == "cann_compressor"
     metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 3, 5], dtype=torch.int32), 6)
-    result = npu.compress_csa2(model, x, metadata)
+    result = attention.compress_csa2(model, x, metadata)
     assert result.shape == (1, 2, 2) and result.dtype == torch.bfloat16
     result.sum().backward()
     assert x.grad[:, 5].count_nonzero() == 0
@@ -183,32 +226,40 @@ def test_compressor_packed_pages_casts_and_norm(vendor, monkeypatch):
 
 
 def test_kl_paired_slots_sum_and_upstream_gradient(vendor, monkeypatch):
+    from torchturbo.ops.providers.npu import sparse_lightning_indexer_kl_loss_grad as kl
+
+    monkeypatch.setattr(kl, "_SORT_ELEMENTS", 6)  # Two rows and a partial final chunk.
     metadata = torch.tensor([42])
 
     def make_metadata(*dims, **kwargs):
         assert dims == (2, 1, 4)
         assert kwargs["batch_size"] == 1 and kwargs["topk"] == 3
-        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 2
+        assert kwargs["layout_q"] == kwargs["layout_k"] == "TND"
+        assert kwargs["mask_mode"] == 3 and kwargs["cmp_ratio"] == 1
+        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 3
         return metadata
 
     def grad(q, k, w, indices, target, **kwargs):
         assert kwargs["metadata"] is metadata and kwargs["cmp_ratio"] == 1
-        assert indices.tolist() == [[[1, 0, -1]], [[0, -1, -1]]]
-        assert target.tolist() == [[[0.75, 0.25, 0]], [[1, 0, 0]]]
-        prob = torch.tensor([[[0.5, 0.5, math.nan]], [[0.5, math.nan, math.nan]]])
+        assert indices.tolist() == [[[0, -1, -1]], [[1, 0, -1]], [[2, 1, -1]]]
+        assert target.tolist() == [[[0, 0, 0]], [[0.375, 0.125, 0]], [[0.125, 0.125, 0]]]
+        prob = torch.tensor([[[1, math.nan, math.nan]], [[0.5, 0.5, math.nan]], [[0.5, 0.5, math.nan]]])
         return q, k * 2, w * 3, prob
 
     vendor.sparse_lightning_indexer_kl_loss_grad_metadata = make_metadata
     vendor.sparse_lightning_indexer_kl_loss_grad = grad
-    _dispatch(monkeypatch, "sli_kl_loss_grad_metadata", "sli_kl_loss")
-    inputs = [torch.ones(shape, requires_grad=True) for shape in ((2, 2, 4), (2, 1, 4), (2, 2))]
-    target = torch.tensor([[[0, 0.75, 0.25]], [[0, 1, 0]]], requires_grad=True)
-    cu = torch.tensor([0, 2], dtype=torch.int32)
-    loss = npu.indexer_kl_sum(
-        *inputs, torch.tensor([[[-1, 1, 0]], [[-1, 0, -1]]]), target,
-        query_cu=cu, key_cu=cu, key_residual=None, ratio=1, max_query=2, max_key=2,
+    _dispatch(monkeypatch, "sli_kl_loss")
+    inputs = [torch.ones(shape, requires_grad=True) for shape in ((3, 2, 4), (3, 1, 4), (3, 2))]
+    # One ignored row, one half-mass row, and one exact match after normalization.
+    target = torch.tensor([[[0, 0, 0]], [[0, 0.375, 0.125]], [[0.125, 0, 0.125]]], requires_grad=True)
+    packed = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 3], dtype=torch.int32), 3)
+    slots = torch.tensor([[[0, -1, -1], [-1, 1, 0], [2, -1, 1]]])
+    q, k, w = inputs
+    loss = attention.packed_indexer_kl_sum(
+        q[None], k.transpose(0, 1), w[None], slots, target.transpose(0, 1),
+        packed, ratio=1,
     )
-    assert loss.item() == pytest.approx(0.75 * math.log(1.5) + 0.25 * math.log(0.5) + math.log(2))
+    assert loss.item() == pytest.approx(0.5 * (0.75 * math.log(1.5) + 0.25 * math.log(0.5)))
     (loss * 0.25).backward()
     assert target.grad is None
     for i, tensor in enumerate(inputs, 1):
