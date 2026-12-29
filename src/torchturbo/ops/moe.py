@@ -1,13 +1,44 @@
-"""Shared MoE routing, transport and permutation contracts."""
+"""Shared MoE activations, routing, transport and permutation contracts."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from torchturbo.runtime import DeviceRuntime
+
+
+@lru_cache(maxsize=16)
+@torch.inference_mode(False)
+def _swiglu_limits(device: torch.device, limit: float) -> tuple[torch.Tensor, torch.Tensor]:
+    # Broadcast over the gate and up halves without materializing a full mask.
+    lower = torch.tensor([[-torch.inf], [-limit]], device=device, dtype=torch.float32)
+    return lower, torch.tensor(limit, device=device, dtype=torch.float32)
+
+
+def can_use_packed_swiglu(
+    x: torch.Tensor, activation_func: Callable, limit: float, clamp_gate_after_activation: bool,
+) -> bool:
+    """Only the FP32 SiLU path with a pre-activation cap matches packed SwiGLU."""
+    return activation_func is F.silu and not clamp_gate_after_activation and x.dtype == torch.float32 and limit >= 0
+
+
+def packed_swiglu(
+    x: torch.Tensor, limit: float, swiglu: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Cap the gate above and the up projection on both sides."""
+    if not x.numel():
+        gate, up = x.chunk(2, dim=-1)
+        return gate * up
+    if limit:
+        lower, upper = _swiglu_limits(x.device, limit)
+        x = torch.clamp(x.unflatten(-1, (2, -1)), min=lower, max=upper).flatten(-2)
+    return swiglu(x)
 
 
 class VirtualExpertPlannerWorkspace:

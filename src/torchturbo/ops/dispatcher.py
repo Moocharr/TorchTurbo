@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -14,9 +14,16 @@ from torchturbo.logging import get_logger
 from torchturbo.runtime import DeviceRuntime, TurboDevice
 
 from .base import OpImpl, OpImplKind, OpPolicy, OpSpec
-from .moe import HybridEPHandle, MoEPermutation, VirtualExpertPlannerWorkspace, get_expert_indices
+from .moe import (
+    HybridEPHandle,
+    MoEPermutation,
+    VirtualExpertPlannerWorkspace,
+    can_use_packed_swiglu,
+    get_expert_indices,
+    packed_swiglu,
+)
 from .packed_params import get_packed_params
-from .plugins import OpPluginSpec
+from .plugins import OpPluginSpec, PluginOpImpl
 from .providers import iter_provider_modules
 from .registry import OpRegistry
 
@@ -28,6 +35,17 @@ class _Candidate:
     impl: OpImpl
     spec: OpSpec
     fallback: bool
+
+
+def _accepts_mla_length_hint(target: Callable[..., Any]) -> bool:
+    """Omit the optional hint for legacy plugins and opaque extension functions."""
+    if isinstance(target, torch.nn.Module) and type(target).__call__ is torch.nn.Module.__call__:
+        target = target.forward
+    try:
+        inspect.signature(target).bind_partial(max_seqlens=None)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 class OpDispatcher:
@@ -75,7 +93,15 @@ class OpDispatcher:
             tuple[str, str, str | None], _Candidate
         ] = {}
         self._unresolved_ops: dict[str, str] = {}
-        self._configure(plugin_specs if plugin_specs is not None else [])
+        plugins = plugin_specs if plugin_specs is not None else []
+        self._configure(plugins)
+        self._legacy_mla_plugins = {
+            binding.impl_name
+            for plugin in plugins
+            for binding in plugin.bindings
+            if binding.op_name == "sparse_flash_mla" and not _accepts_mla_length_hint(binding.target)
+        }
+        self._packed_swiglu = self._resolve_packed_swiglu()
 
     @property
     def device_runtime(self) -> DeviceRuntime:
@@ -290,6 +316,19 @@ class OpDispatcher:
             impl = self._overrides.get(op_name)
         return self._candidate_impl(op_name, self._device_runtime.turbo_device, impl=impl)
 
+    def selected_spec(self, op_name: str) -> OpSpec | None:
+        """Return the provider selected at startup, or None for an unavailable optional op."""
+        key = self._candidate_key(op_name, self._device_runtime.turbo_device, self._overrides.get(op_name))
+        candidate = self._candidate_impl_cache.get(key)
+        return candidate.spec if candidate is not None else None
+
+    def selected_plugin(self, op_name: str) -> PluginOpImpl | None:
+        """Return the selected external binding, regardless of its implementation kind."""
+        if self.selected_spec(op_name) is None:
+            return None
+        provider = self.get_impl(op_name)
+        return provider if isinstance(provider, PluginOpImpl) else None
+
     def log_ops_selection(self) -> None:
         """Log the selected ops for this dispatcher."""
         selected_candidates = {
@@ -448,6 +487,16 @@ class OpDispatcher:
         """Add each expert's X.T @ dY to its accumulator slice in place."""
         self._dispatch("grouped_matmul_add", accumulator, x, dy, tokens_per_expert, impl=impl)
 
+    def _resolve_packed_swiglu(self) -> OpImpl | None:
+        """Honor explicit bindings first, then prefer a complete gate plugin."""
+        if "gated_activation" in self._overrides:
+            return None
+        if "swiglu" in self._overrides:
+            return self.get_impl("swiglu")
+        if self.selected_plugin("gated_activation") is not None:
+            return None
+        return self.selected_plugin("swiglu")
+
     def gated_activation(
         self,
         x,
@@ -457,6 +506,11 @@ class OpDispatcher:
         clamp_gate_after_activation: bool = False,
         impl: str | None = None,
     ):
+        if (
+            impl is None and self._packed_swiglu is not None
+            and can_use_packed_swiglu(x, activation_func, limit, clamp_gate_after_activation)
+        ):
+            return packed_swiglu(x, limit, self._packed_swiglu)
         return self._dispatch(
             "gated_activation",
             x,
@@ -640,10 +694,14 @@ class OpDispatcher:
         cu_seq_lens_q=None,
         cu_seq_lens_ori_kv=None,
         cu_seq_lens_cmp_kv=None,
+        max_seqlens: tuple[int, int, int] | None = None,
         impl: str | None = None,
     ):
-        return self._dispatch(
-            "sparse_flash_mla",
+        """Optional max_seqlens are the per-sample maxima for Q, original KV and compressed KV."""
+        provider = self.get_impl("sparse_flash_mla", impl=impl)
+        if self._legacy_mla_plugins and provider.op_spec().impl_name in self._legacy_mla_plugins:
+            max_seqlens = None
+        return provider(
             query,
             ori_kv,
             cmp_kv,
@@ -657,7 +715,7 @@ class OpDispatcher:
             cu_seq_lens_q=cu_seq_lens_q,
             cu_seq_lens_ori_kv=cu_seq_lens_ori_kv,
             cu_seq_lens_cmp_kv=cu_seq_lens_cmp_kv,
-            impl=impl,
+            **({"max_seqlens": max_seqlens} if max_seqlens is not None else {}),
         )
 
     def lightning_indexer(self, *args, impl: str | None = None, **kwargs):
