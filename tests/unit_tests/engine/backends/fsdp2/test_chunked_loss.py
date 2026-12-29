@@ -66,6 +66,8 @@ class _CountingLinear(nn.Linear):
 class _ContractOutput(ModelOutput):
     logits: torch.Tensor | None = None
     mtp_logits: list[torch.Tensor] | None = None
+    aux_loss: torch.Tensor | None = None
+    auxiliary_loss_sum: torch.Tensor | None = None
 
 
 class _ContractModel(TurboModel, nn.Module):
@@ -592,3 +594,106 @@ def test_chunk_loss_lm_head_post_backward_follows_weight_gradient(monkeypatch):
     assert events == [True]
     assert model.hidden.grad is not None
     assert lm_head.weight.grad is not None
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("sp_size", [1, 2])
+def test_empty_microbatch_with_positive_step_count(monkeypatch, chunked, sp_size):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: sp_size)
+    backend = _backend(enabled=chunked)
+    model = _ContractModel()
+    batch = _batch()
+    batch["labels"].fill_(-100)
+    if sp_size == 2:
+        # Only the other shard has a target after the next-token shift.
+        batch["labels"][0, -1] = 4
+        model.hidden = nn.Parameter(model.hidden[:, :2].detach())
+        backend.get_sp_info = lambda: {"sp_size": 2, "sp_group": None, "sp_rank": 0}
+    loss = backend.compute_loss(model, batch, num_items_in_batch=torch.tensor(3 * sp_size))
+    loss.backward()
+    assert loss.item() == 0
+    assert torch.count_nonzero(model.hidden.grad) == 0
+
+
+class _LossHookModel(_ContractModel):
+    def on_lm_loss(self, loss, outputs, normalizer):
+        return loss + outputs.auxiliary_loss_sum / normalizer
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("rank,expected", [
+    (None, [True, False, True, False]),
+    (0, [True, False, True, True]),
+    (1, [False, True, False, False]),
+])
+def test_model_loss_hook_uses_main_ce_targets(chunked, monkeypatch, rank, expected):
+    class AuxiliaryModel(_LossHookModel):
+        def forward(self, *args, loss_mask, **kwargs):
+            assert loss_mask.tolist() == [expected]
+            outputs = super().forward(*args, **kwargs)
+            outputs.aux_loss = torch.tensor(5.0)  # Router metrics are not token loss sums.
+            outputs.auxiliary_loss_sum = self.scale.square()
+            outputs.extra_metric = self.scale.detach()
+            return outputs
+
+    model = AuxiliaryModel()
+    model.scale = nn.Parameter(torch.tensor(2.0))
+    backend = _backend(enabled=chunked)
+    prepared = []
+    prepare = backend._prepare_loss_labels
+
+    def record(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        prepared.append(result)
+        return result
+
+    monkeypatch.setattr(backend, "_prepare_loss_labels", record)
+    batch = _batch()
+    if rank is None:
+        batch["cu_seq_lens_q"] = torch.tensor([0, 2, 4], dtype=torch.int32)
+        denominator = 2
+    else:
+        # The first rank predicts token 5 across the SP cut. The second
+        # excludes the sample boundary and the right alignment tail.
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+        backend.get_sp_info = lambda: {"sp_size": 2, "sp_group": None, "sp_rank": rank}
+        batch["labels"] = torch.tensor([[1, 2, -100, 4, 5, 1, 2, 3]])
+        batch["cu_seq_lens_q"] = torch.tensor([0, 5, 7], dtype=torch.int32)
+        denominator = 4 * 2
+    loss, outputs = backend.compute_loss(model, batch, return_outputs=True)
+    assert len(prepared) == 1
+    assert outputs.auxiliary_loss_sum.item() == 4.0
+    assert outputs["logits"] is outputs.logits
+    assert (outputs.logits is None) == chunked
+    assert outputs.extra_metric.item() == 2.0
+    assert outputs.aux_loss.item() == 5.0
+    torch.testing.assert_close(loss.detach(), outputs.main_loss + 4.0 / denominator)
+    loss.backward()
+    torch.testing.assert_close(model.scale.grad, torch.tensor(4.0 / denominator))
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_auxiliary_sum_weights_uneven_microbatches_by_token(chunked, monkeypatch):
+    """One supervised token and three must get identical per-token gradients."""
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+
+    class AuxiliaryModel(_LossHookModel):
+        def forward(self, *args, terms, loss_mask, **kwargs):
+            assert loss_mask.sum() == terms.numel()
+            output = super().forward(*args, **kwargs)
+            output.auxiliary_loss_sum = terms.sum()
+            return output
+
+    backend = _backend(enabled=chunked)
+    model = AuxiliaryModel()
+    terms = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
+    for micro in terms.split((1, 3)):
+        batch = _batch()
+        batch["labels"][:, :-micro.numel()] = -100
+        batch["terms"] = micro
+        loss, output = backend.compute_loss(
+            model, batch, return_outputs=True, num_items_in_batch=torch.tensor(4),
+        )
+        torch.testing.assert_close(loss.detach(), output.main_loss + micro.detach().sum() / 4, atol=0, rtol=0)
+        loss.backward()
+    torch.testing.assert_close(terms.grad, torch.full_like(terms, 0.25), atol=0, rtol=0)
