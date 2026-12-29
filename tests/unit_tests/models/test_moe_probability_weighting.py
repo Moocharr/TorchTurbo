@@ -54,6 +54,32 @@ def _layer(*, on_input, use_lora=False, dtype=torch.float32):
     return layer
 
 
+@pytest.mark.parametrize("limit", [0.0, 0.7])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_fp32_expert_activation_weights_before_rounding(limit, dtype):
+    config = MoEConfig(
+        hidden_size=4, moe_ffn_hidden_size=8, gated_linear_unit=True,
+        activation_func=F.silu, moe_swiglu_limit=[limit],
+    )
+    experts = GroupedMLP(1, False, config, layer_number=0, activation_in_fp32=True)
+    values = torch.linspace(-2, 2, 32, dtype=dtype).reshape(2, 16).requires_grad_()
+    probs = torch.tensor([[0.37193], [0.79479]], requires_grad=True)
+    actual = experts.activation_func_with_probs(values, probs)
+    gate, up = values.float().chunk(2, dim=-1)
+    if limit:
+        gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    activated = F.silu(gate) * up
+    expected = (activated * probs).to(dtype)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    if dtype == torch.bfloat16:
+        assert not torch.equal((activated.to(dtype) * probs).to(dtype), expected)
+    inputs = (values, probs)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs),
+        atol=0, rtol=0,
+    )
+
+
 def test_completed_dispatch_stages_release_their_activation_buffers(monkeypatch):
     # Give each collective a distinct receive buffer, as in multi-rank EP.
     # Keep the real router, dispatcher stages, native operators, and experts.

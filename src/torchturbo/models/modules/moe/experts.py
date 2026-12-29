@@ -72,6 +72,8 @@ class GroupedMLP(torch.nn.Module):
         use_te: bool,
         config: MoEConfig,
         layer_number: int = None,
+        *,
+        activation_in_fp32: bool = False,
     ):
         super().__init__()
         if config.moe_virtual_expert_load_balance and use_te:
@@ -103,10 +105,10 @@ class GroupedMLP(torch.nn.Module):
                 )
 
             def glu(x):
-                if (
-                    self.config.activation_func is F.silu
-                    and self.swiglu_limit == 0.0
-                ):
+                if activation_in_fp32:
+                    # Keep the gated product in FP32 through routing-weight multiplication.
+                    x = x.float()
+                elif self.config.activation_func is F.silu and self.swiglu_limit == 0.0:
                     return ops.swiglu(x)
                 return ops.gated_activation(
                     x,
@@ -214,9 +216,9 @@ class GroupedMLP(torch.nn.Module):
     def activation_func_with_probs(
         self, hidden_states: torch.Tensor, probs: torch.Tensor,
     ) -> torch.Tensor:
-        """Weight activated expert features before FC2, retaining probability precision."""
-        hidden_states = self.activation_func(hidden_states)
-        return (hidden_states * probs).to(hidden_states.dtype)
+        """Apply routing weights before casting the activation back to the FC1 output dtype."""
+        activated = self.activation_func(hidden_states)
+        return (activated * probs).to(hidden_states.dtype)
 
     def bind_virtual_experts(self, load_balancer: "VirtualExpertLoadBalancer") -> None:
         """Use the packed native weight and the shared replica slots for each projection."""
