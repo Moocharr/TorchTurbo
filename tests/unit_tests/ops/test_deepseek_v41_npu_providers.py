@@ -2,12 +2,16 @@
 
 import importlib
 import sys
-from types import ModuleType, SimpleNamespace
+from dataclasses import replace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
-from torchturbo.ops import OpDispatcher, ops
+from torchturbo.models.deepseek_v41 import attention, npu
+from torchturbo.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41RMSNorm
+from torchturbo.models.deepseek_v41.packed_metadata import PackedAttentionMetadata
+from torchturbo.ops import OpDispatcher, OpPolicy, ops
 from torchturbo.ops.registry import registry
 from torchturbo.runtime.npu import NpuRuntime
 
@@ -81,6 +85,82 @@ def test_v2_requires_both_candidate_keywords(vendor, monkeypatch):
         _dispatch(monkeypatch).get_impl("lightning_indexer_v2")
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_indexer_source_consumer_and_plain_packed_offsets(vendor, monkeypatch, wrapped):
+    indices = torch.zeros(4, 1, 1, dtype=torch.int32)
+    pool = torch.arange(8).view(2, 4).T
+
+    def check_layout(kwargs):
+        assert kwargs["cu_seqlens_q"].tolist() == [0, 2, 4]
+        assert kwargs["cu_seqlens_k"].tolist() == [0, 1, 2]
+        assert kwargs["cmp_residual_k"].tolist() == [0, 0] and kwargs["cmp_ratio"] == 2
+        assert kwargs["layout_q"] == kwargs["layout_k"] == "TND"
+        assert kwargs["mask_mode"] == 3 and kwargs["max_seqlen_q"] == -1
+
+    def indexer(q, k, w, topk, *, candidate_topk_blocks=None, **kwargs):
+        assert q.dtype == k.dtype == torch.bfloat16 and w.dtype == torch.float32
+        assert [t.data_ptr() for t in (q, w, k)] == [t.data_ptr() for t in inputs[1:]]
+        check_layout(kwargs)
+        if candidate_topk_blocks is None:
+            assert kwargs["return_value"] == 0
+            return indices, None
+        assert candidate_topk_blocks == 64 and kwargs["candidate_block_size"] == 8
+        return indices, None, pool, None
+
+    def sparse(q, k, w, topk, candidates, **kwargs):
+        check_layout(kwargs)
+        assert candidates.is_contiguous() and torch.equal(candidates, pool)
+        assert kwargs["candidate_block_size"] == 8
+        return indices, None
+
+    def forwarding_wrapper(*args, **kwargs):
+        return indexer(*args, **kwargs)
+
+    vendor.lightning_indexer_v2 = SimpleNamespace(lightning_indexer=forwarding_wrapper if wrapped else indexer)
+    vendor.sparse_lightning_indexer = sparse
+    _dispatch(monkeypatch, "lightning_indexer_v2", "sparse_lightning_indexer")
+    native = OpDispatcher(device_runtime=NpuRuntime(), registry=registry, default_policy=OpPolicy.NATIVE)
+    with pytest.raises(RuntimeError, match="policy=native"):
+        native.get_impl("lightning_indexer_v2")
+    index = SimpleNamespace(
+        compress_ratio=2, index_topk=1,
+        candidate_source_ratio=2, candidate_topk_blocks=64, candidate_block_size=8, is_candidate_source=True,
+    )
+    inputs = (index, torch.ones(1, 4, 1, 2, dtype=torch.bfloat16), torch.ones(1, 4, 1),
+              torch.ones(1, 2, 2, dtype=torch.bfloat16))
+    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 2, 4], dtype=torch.int32), 4)
+    picks, candidates = attention.select_indexer_blocks(*inputs, None, metadata)
+    assert picks.dtype == torch.int32
+    assert picks.flatten().tolist() == [-1, 0, -1, 1]
+    assert torch.equal(candidates, pool)
+    index.is_candidate_source = False
+    for source in (candidates, None):
+        selected, unused = attention.select_indexer_blocks(*inputs, source, metadata)
+        assert torch.equal(selected, picks) and unused is None
+
+
+def test_sharded_indexer_uses_local_queries_and_visible_key_prefixes(monkeypatch):
+    def score(q, k, w, topk, **kwargs):
+        assert q.flatten().tolist() == w.flatten().tolist() == [4, 6, 7]
+        assert k.flatten().tolist() == [0, 1, 2]
+        assert kwargs["cu_seqlens_q"].tolist() == [0, 1, 3]
+        assert kwargs["cu_seqlens_k"].tolist() == [0, 2, 3]
+        assert kwargs["cmp_residual_k"].tolist() == [1, 0]
+        return torch.tensor([[[1]], [[0]], [[0]]], dtype=torch.int32), None
+
+    monkeypatch.setattr(attention, "ops", SimpleNamespace(lightning_indexer_v2=score))
+    index = SimpleNamespace(
+        compress_ratio=2, index_topk=1,
+        candidate_block_size=8, is_candidate_source=False,
+    )
+    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 5, 6, 11], dtype=torch.int32), 12)
+    metadata = replace(metadata, query_start=4)
+    q, k = torch.arange(4, 8).view(1, 4, 1, 1), torch.arange(4).view(1, 4, 1)
+    picks, _ = attention.select_indexer_blocks(index, q, q.squeeze(-1), k, None, metadata)
+    assert picks.dtype == torch.int32
+    assert picks.flatten().tolist() == [1, -1, -1, 2]
+
+
 def test_sparse_mla_provider_makes_backward_input_contiguous(vendor, monkeypatch):
     lengths = []
 
@@ -104,3 +184,37 @@ def test_sparse_mla_provider_makes_backward_input_contiguous(vendor, monkeypatch
     grad = torch.randn(2, 3, 8).transpose(0, 1)
     torch.testing.assert_close(torch.autograd.grad(output, q, grad)[0], grad)
     assert lengths == [(2, 2, 0)] * 2
+
+
+def test_compressor_packed_pages_casts_and_norm(vendor, monkeypatch):
+    def compressor(x, wkv, wgate, state, ape, ratio, **kwargs):
+        assert x.shape == (5, 1024)
+        assert x.dtype == wkv.dtype == wgate.dtype == torch.bfloat16
+        assert state.dtype == ape.dtype == torch.float32 and ratio == 2
+        assert kwargs["state_block_table"].tolist() == [[1], [0]]
+        assert kwargs["cu_seqlens"].tolist() == [0, 3, 5]
+        assert kwargs["coff"] == kwargs["cache_mode"] == 1
+        return x @ (wkv + wgate).T
+
+    def norm(x, gamma, eps):
+        assert x.shape == (2, 2) and gamma.dtype == torch.float32 and eps == 1e-6
+        return (x * gamma.to(x.dtype), None)
+
+    vendor.compressor = compressor
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_rms_norm=norm))
+    monkeypatch.delenv("TORCH_TURBO_DISABLE_V41_FUSED_COMPRESSOR", raising=False)
+    dispatcher = _dispatch(monkeypatch, "rms_norm")
+    model = SimpleNamespace(
+        compress_ratio=2, head_dim=2, wkv=torch.nn.Linear(1024, 2), wgate=torch.nn.Linear(1024, 2),
+        norm=DeepseekV41RMSNorm(2, eps=1e-6),
+    )
+    model.norm.forward = MethodType(npu._fused_rms_norm, model.norm)
+    x = torch.ones(1, 6, 1024, dtype=torch.bfloat16, requires_grad=True)
+    assert dispatcher.get_impl("compressor").op_spec().impl_name == "cann_compressor"
+    metadata = PackedAttentionMetadata.from_boundaries(torch.tensor([0, 3, 5], dtype=torch.int32), 6)
+    result = attention.compress_csa2(model, x, metadata)
+    assert result.shape == (1, 2, 2) and result.dtype == torch.bfloat16
+    result.sum().backward()
+    assert x.grad[:, 5].count_nonzero() == 0
+    for weight in (model.wkv.weight, model.wgate.weight, model.norm.weight):
+        assert weight.grad.dtype == torch.float32

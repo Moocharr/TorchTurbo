@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
+from torch.utils.hooks import RemovableHandle
 from transformers import AutoModelForCausalLM
 
 from ...engine.backends.fsdp2.config import CPUOffloadMode
@@ -24,10 +26,13 @@ from ..base import TurboModel
 from ..modules.cpu_resident import CPUResidentParameter, NodeSharedCPUResidentParameter
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
+from . import attention
+from .attention import SequenceParallelContext
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from .engram import prefetch_host_engram
 from .inputs import prepare_packed_inputs
 from .modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from .packed_metadata import prepare_metadata
 from .parallel_plan import get_parallel_plan
 
 if TYPE_CHECKING:
@@ -146,6 +151,9 @@ class DeepseekV41WeightConverter(BaseWeightConverter):
 class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
     def __init__(self, config: DeepseekV41Config) -> None:
         super().__init__(config)
+        self.sequence_parallel: SequenceParallelContext | None = None
+        self._sp_hooks: list[RemovableHandle] = []
+        self._npu_patch_targets = frozenset(vars(config).get("_npu_patch_targets", ()))
         if config.text_config.engram_host_offload:
             self._prepare_engram_inputs = MethodType(prefetch_host_engram, self)
             for layer_id in config.text_config.engram_layer_ids:
@@ -157,17 +165,22 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
     @classmethod
     @contextmanager
     def init_context(cls, config: DeepseekV41Config, engine_config: EngineConfig) -> Iterator[None]:
+        from . import npu
+
         text = config.text_config
         collective_check(lambda: _validate_sft_config(text, engine_config))
         # Source checkpoints may append MTP ratios before base init strips MTP.
         if len(text.compress_ratios) != text.num_hidden_layers:
             text.compress_ratios = text.compress_ratios[:text.num_hidden_layers]
         host_layout = text.engram_layout() if text.engram_host_offload else None
-        reference_kl, reference_host, reference_ratios = rank_zero_call(
-            lambda: (text.indexer_kl_loss_coeff, host_layout, text.compress_ratios)
+        sp_size = engine_config.parallel_plan.sp_size if engine_config.parallel_plan is not None else 1
+        reference_kl, reference_host, reference_ratios, reference_sp = rank_zero_call(
+            lambda: (text.indexer_kl_loss_coeff, host_layout, text.compress_ratios, sp_size)
         )
 
-        def check_settings() -> None:
+        def check_settings() -> frozenset[str]:
+            if sp_size != reference_sp:
+                raise ValueError("DeepSeek V4.1 requires the same SP size on all ranks.")
             if text.indexer_kl_loss_coeff != reference_kl:
                 raise ValueError("DeepSeek V4.1 requires the same indexer_kl_loss_coeff on all ranks.")
             if text.compress_ratios != reference_ratios:
@@ -177,24 +190,93 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             text.validate_attention_layout()
             if text.indexer_kl_loss_coeff:
                 raise NotImplementedError("Indexer KL requires the KL training kernels.")
+            return npu.check_fusion_policy(text, engine_config, sp_size)
 
-        collective_check(check_settings)
-        if engine_config.parallel_plan is not None and engine_config.parallel_plan.sp_size != 1:
-            raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
+        patch_targets = collective_check(check_settings)
         ac_config = engine_config.activation_checkpointing
         if ac_config.enabled:
             cls._validate_checkpointing(ac_config.use_reentrant)
         with super().init_context(config, engine_config):
             config._attn_implementation = "eager"
             state = cls._force_config_dtype_float32(config.text_config)
+            previous = vars(config).get("_npu_patch_targets")
+            config._npu_patch_targets = sorted(patch_targets)
             try:
                 yield
             finally:
+                if previous is None:
+                    del config._npu_patch_targets
+                else:
+                    config._npu_patch_targets = previous
                 cls._restore_config_dtype(config.text_config, state)
 
     @classmethod
     def get_default_parallel_plan(cls, **kwargs: Any) -> FSDPParallelPlan:
         return get_parallel_plan()
+
+    def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
+        from . import npu
+
+        sp = parallel_context["sp"]
+        targets = self._npu_patch_targets
+        if sp["sp_size"] > 1 and "sparse_flash_mla" not in targets:
+            raise NotImplementedError("DeepSeek V4.1 sequence parallelism requires fused sparse attention.")
+        if targets:
+            self._bind_packed_attention(targets, **sp)
+            npu.apply_patches(self, targets)
+
+    def _bind_packed_attention(
+        self, selected: Collection[str], *, sp_group: torch.distributed.ProcessGroup | None,
+        sp_size: int, sp_rank: int,
+    ) -> None:
+        """Bind the packed kernels and their input hooks in one pass over the layers."""
+        mla = "sparse_flash_mla" in selected
+        indexer = "lightning_indexer_v2" in selected
+        compressor = "compressor" in selected
+        if not (mla or indexer or compressor):
+            return
+        if sp_size > 1 and sp_group is None:
+            raise ValueError("DeepSeek V4.1 sequence parallelism requires a process group.")
+
+        sp = SequenceParallelContext(sp_group, sp_size, sp_rank) if sp_size > 1 else None
+        for hook in self._sp_hooks:
+            hook.remove()
+        self._sp_hooks.clear()
+        self.sequence_parallel = sp
+        self._prepare_metadata = partial(
+            prepare_metadata, require_boundaries=True, sp_size=sp_size, sp_rank=sp_rank,
+        )
+        if sp is not None and self.engram_hash is not None:
+            self._sp_hooks.append(self.embed.register_forward_pre_hook(sp.slice_embedding_input))
+
+        window_size = self.config.text_config.sliding_window
+        inner_forward = partial(attention.packed_inner_attention, window_size=window_size)
+        project = partial(attention.project_unpooled_kv, sp=sp)
+        shared_kv = partial(attention.compact_shared_kv, compact_indexer=indexer)
+        for layer in self.layers:
+            attn = layer.attn
+            if mla:
+                # The producer and consumer must agree on the original KV span.
+                attn.pre_attention_ops._window_kv = partial(
+                    attention.window_kv, sp=sp, window_size=window_size, ratio=attn.compress_ratio,
+                )
+                inner = attn.inner_attention_ops
+                inner.forward = MethodType(inner_forward, inner)
+            if indexer and attn.indexer is not None:
+                attn.indexer._select_blocks = MethodType(attention.select_indexer_blocks, attn.indexer)
+            if not layer.is_kv_source:
+                continue
+            if mla:
+                layer._compute_shared_kv = MethodType(shared_kv, layer)
+            if attn.compress_ratio == 1:
+                if mla:
+                    attn.compressor.forward = MethodType(project, attn.compressor)
+                continue
+            if sp is not None:
+                hook = attn.compressor.register_forward_pre_hook(sp.gather_compressor_input)
+                self._sp_hooks.append(hook)
+            if compressor and attn.compress_ratio == 2:
+                attn.compressor.forward = MethodType(attention.compress_csa2, attn.compressor)
 
     def _freeze_fixed_parameters(self) -> None:
         text = self.config.text_config
@@ -243,6 +325,9 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         """Keep boundary metadata global and slice aligned token inputs."""
         spec = super().get_sequence_parallel_input_slicing_spec()
         sliced_inputs = (*spec.sliced_inputs, ("inputs_embeds", 1))
+        if self.engram_hash is not None:
+            # Preserve left context for Engram. Only the token embedding receives sliced IDs.
+            sliced_inputs = tuple(entry for entry in sliced_inputs if entry[0] != "input_ids")
         return replace(spec, sliced_inputs=sliced_inputs)
 
     def on_prepare_inputs(
@@ -252,4 +337,5 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         source_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         prepared = super().on_prepare_inputs(inputs, source_inputs=source_inputs)
-        return prepare_packed_inputs(prepared)
+        sp_size = self.sequence_parallel.size if self.sequence_parallel is not None else 1
+        return prepare_packed_inputs(prepared, sp_size=sp_size)
