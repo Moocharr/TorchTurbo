@@ -59,6 +59,21 @@ def test_padded_batch_is_sliced_once_at_the_boundary(monkeypatch, sp_rank):
     assert inputs["coordinates"].shape == (3, 1, 5)
 
 
+def test_rebind_input_slicing_preserves_outer_wrapper(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    model = _CaptureInputs()
+    spec = SequenceParallelInputSlicingSpec(model, _CaptureInputs.forward)
+    patch_forward_for_sp_input_slicing(spec, object(), 2, 0)
+    sliced = model.forward
+    model.forward = lambda **kw: sliced(**kw)["position_ids"]
+    positions = torch.arange(8)[None]
+    torch.testing.assert_close(model(position_ids=positions), positions[:, :4])
+    patch_forward_for_sp_input_slicing(spec, None, 1, 0)
+    assert model(position_ids=positions) is positions
+    patch_forward_for_sp_input_slicing(spec, object(), 2, 1)
+    torch.testing.assert_close(model(position_ids=positions), positions[:, 4:])
+
+
 @pytest.mark.parametrize("seq_len, sp_size", [(5, 1), (4, 2)])
 def test_aligned_batches_are_copied_without_padding(seq_len, sp_size):
     spec = SequenceParallelInputSlicingSpec(_CaptureInputs(), _CaptureInputs.forward)

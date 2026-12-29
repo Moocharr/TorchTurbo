@@ -30,7 +30,7 @@ from torchturbo.engine.optimizers import (
 )
 from torchturbo.engine.utils import match_fqn
 from torchturbo.models.modules.attention.ulysses import (
-    patch_forward_for_sp_input_slicing,
+    bind_model_sp_inputs,
     slice_input_tensor,
     ulysses_pad_inputs,
 )
@@ -484,12 +484,7 @@ class FSDP2Backend(BaseBackend):
         # first so activation checkpointing wraps it and remains effective.
         sp_info = self.get_sp_info()
         if sp_info["sp_size"] > 1:
-            patch_forward_for_sp_input_slicing(
-                model.get_sequence_parallel_input_slicing_spec(),
-                sp_info["sp_group"],
-                sp_info["sp_size"],
-                sp_info["sp_rank"],
-            )
+            bind_model_sp_inputs(model, **sp_info)
 
         # Freeze model-authored patterns into exact targets before later
         # transformations can add wrappers or replace parameter objects.
