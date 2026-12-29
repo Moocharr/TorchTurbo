@@ -158,7 +158,7 @@ def test_cpu_offload_grad_norm_counts_replicated_grad_once(monkeypatch):
 
 
 @pytest.mark.parametrize("norm_type", [2.0, float("inf")])
-@pytest.mark.parametrize("max_norm", [1.0, 1000.0])
+@pytest.mark.parametrize("max_norm", [1.0, 1000.0, float("inf")])
 def test_cpu_offload_norm_scales_experts_before_clipping(monkeypatch, norm_type, max_norm):
     backend = make_backend()
     backend.gradient_scaling_factor = 0.125
