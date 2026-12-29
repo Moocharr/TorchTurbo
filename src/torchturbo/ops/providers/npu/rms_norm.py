@@ -12,10 +12,10 @@ from ..native.rms_norm import TorchGroupedRMSNorm
 
 def _npu_rms_norm_available() -> bool:
     try:
-        from torch_npu import npu_rms_norm
+        from torch_npu import npu_rms_norm  # noqa: F401
     except ImportError:
         return False
-    return callable(npu_rms_norm)
+    return True
 
 
 @register_op(

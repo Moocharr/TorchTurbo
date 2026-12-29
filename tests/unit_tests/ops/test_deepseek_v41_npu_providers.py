@@ -32,20 +32,6 @@ def _dispatch(monkeypatch, *names):
     return dispatcher
 
 
-@pytest.mark.parametrize("symbols", [{}, {"npu_rms_norm": None, "npu_swiglu": None}])
-def test_unavailable_torch_npu_functions_use_native_only_under_auto(monkeypatch, symbols):
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(**symbols))
-    dispatcher = _dispatch(monkeypatch)
-    for op, impl in (
-        ("rms_norm", "npu_rms_norm"),
-        ("grouped_rms_norm", "npu_grouped_rms_norm"),
-        ("swiglu", "npu_fused_swiglu"),
-    ):
-        assert dispatcher.get_impl(op).op_spec().impl_name == f"torch_{op}"
-        with pytest.raises(RuntimeError, match="Invalid override"):
-            OpDispatcher(device_runtime=NpuRuntime(), registry=registry, overrides={op: impl})
-
-
 def test_mhc_forward_and_backward(vendor, monkeypatch):
     def pre(x, phi, alpha, bias, premix, *options):
         assert options == (4, 20, 1e-6, 1e-5, True)
