@@ -170,7 +170,13 @@ class CheckpointCoordinator:
         if model_format is CheckpointFormat.NATIVE:
             metadata = rank_zero_call(lambda: load_metadata(checkpoint_dir))
             if metadata is not None:
-                collective_check(lambda: validate_peft_configs(model, metadata))
+                def validate_resume() -> None:
+                    validate_peft_configs(model, metadata)
+                    validate_config = getattr(model, "validate_checkpoint_config", None)
+                    if validate_config is not None:
+                        validate_config(metadata["model_config"])
+
+                collective_check(validate_resume)
             self._manager.load_native(
                 model, self._manager.native_model_dir(checkpoint_dir)
             )
