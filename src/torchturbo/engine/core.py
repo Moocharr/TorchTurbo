@@ -366,6 +366,8 @@ class TorchTurboEngine:
                     "Using torchturbo model class: %s", turbo_model_cls.__name__
                 )
                 model = turbo_model_cls._from_config(config)
+                # A supplied config may refer to a different tokenizer source.
+                model.name_or_path = str(model_name_or_path)
 
                 # Resolve parallel plan
                 parallel_plan = self._resolve_parallel_plan(model)
