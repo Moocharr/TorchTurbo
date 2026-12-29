@@ -55,23 +55,7 @@ passes global sample boundaries and slices the queries across SP ranks.
 Fused MLA handles the sliding window internally. Explicit window indices
 are built only when computing an Indexer KL target on this path.
 
-## A3 image and operator checks
-
-Build the optional `deepseek-v41` target with BuildKit from the repository
-root. It checks for the `cann_ops_transformer` Python package supplied by
-CANN without loading the NPU driver. The default image remains unchanged.
-
-```bash
-docker build --platform linux/arm64 --target deepseek-v41 \
-    -f docker/npu/Dockerfile_aarch64 -t torchturbo:deepseek-v41 .
-```
-
-If the bundled bindings are missing or incompatible, put a matching
-`cann_ops_transformer` wheel in the build context and add
-`--build-arg CANN_OPS_TRANSFORMER_WHEEL=relative/path/to/package.whl`
-to the command. Use the original wheel filename. Match the A3 CANN 9.2.1
-operator libraries, Python 3.11, PyTorch 2.10 and Linux arm64. The wheel
-supplies the Python bindings only. Run the same image on every node.
+## A3 operator checks
 
 Use separate environments for ms-swift 4.4.2 and LLaMA-Factory 0.9.5.
 For Swift use Transformers 5.9.0, datasets 4.8.4 (provides
