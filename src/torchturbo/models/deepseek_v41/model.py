@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +29,7 @@ from ..modules.cpu_resident import CPUResidentParameter, NodeSharedCPUResidentPa
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from . import attention
-from .attention import SequenceParallelContext
+from .attention import SequenceParallelContext, indexer_attention_loss
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from .engram import prefetch_host_engram
 from .inputs import prepare_packed_inputs
@@ -148,6 +149,9 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         super().__init__(config)
         self.sequence_parallel: SequenceParallelContext | None = None
         self._sp_hooks: list[RemovableHandle] = []
+        self._indexer_kl_sum: Callable[..., torch.Tensor] | None = None
+        if config.text_config.indexer_kl_loss_coeff:
+            self.on_lm_loss = self._add_indexer_kl
         self._npu_patch_targets = frozenset(vars(config).get("_npu_patch_targets", ()))
         if config.text_config.engram_host_offload:
             self._prepare_engram_inputs = MethodType(prefetch_host_engram, self)
@@ -183,8 +187,6 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             if host_layout != reference_host:
                 raise ValueError("DeepSeek V4.1 requires the same Host Engram layout on all ranks.")
             text.validate_attention_layout()
-            if text.indexer_kl_loss_coeff:
-                raise NotImplementedError("Indexer KL requires the KL training kernels.")
             return npu.check_fusion_policy(text, engine_config, sp_size)
 
         patch_targets = collective_check(check_settings)
@@ -242,6 +244,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         self._prepare_metadata = partial(
             prepare_metadata, require_boundaries=True, sp_size=sp_size, sp_rank=sp_rank,
         )
+        self._indexer_kl_sum = attention.packed_indexer_kl_sum if "sli_kl_loss" in selected else None
         if sp is not None and self.engram_hash is not None:
             self._sp_hooks.append(self.embed.register_forward_pre_hook(sp.slice_embedding_input))
 
@@ -274,9 +277,38 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             if compressor and attn.compress_ratio == 2:
                 attn.compressor.forward = MethodType(attention.compress_csa2, attn.compressor)
 
+    @wraps(DeepseekV41ForCausalLM.forward)
+    def forward(self, *args: Any, loss_mask: torch.Tensor | None = None, **kwargs: Any) -> Any:
+        coeff = self.config.text_config.indexer_kl_loss_coeff
+        if not self.training or not coeff:
+            return super().forward(*args, **kwargs)
+
+        return_dict = kwargs.get("return_dict")
+        if return_dict is None:
+            return_dict = self.config.return_dict
+        if self._indexer_kl_sum is None or loss_mask is None or not return_dict:
+            raise ValueError("Indexer KL training requires the packed Engine SFT input and dict output.")
+
+        # Reuse local query indices across all Indexers and checkpoint replay.
+        rows = loss_mask[0].nonzero(as_tuple=True)[0]
+        loss_fn = partial(indexer_attention_loss, supervised_rows=rows, kl_sum=self._indexer_kl_sum)
+        outputs = super().forward(*args, attention_loss=loss_fn, **kwargs)
+        numerator = outputs.auxiliary_loss_sum * coeff
+        if self.sequence_parallel is not None:
+            numerator = self.sequence_parallel.reduce_loss(numerator)
+        outputs.auxiliary_loss_sum = numerator
+        return outputs
+
+    @staticmethod
+    def _add_indexer_kl(loss: torch.Tensor, outputs: Any, normalizer: float | torch.Tensor) -> torch.Tensor:
+        # ModelOutput does not remove the mapping entry on assignment to None.
+        numerator = OrderedDict.pop(outputs, "auxiliary_loss_sum")
+        outputs.auxiliary_loss_sum = None
+        return loss + numerator / normalizer
+
     def _freeze_fixed_parameters(self) -> None:
         text = self.config.text_config
-        super()._freeze_fixed_parameters()
+        super()._freeze_fixed_parameters(freeze_indexer=not text.indexer_kl_loss_coeff)
         for layer_id in text.engram_layer_ids:
             self.layers[layer_id].engram.embed.weight.requires_grad_(text.train_engram)
 

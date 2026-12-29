@@ -59,6 +59,7 @@ def test_non_auto_binds_only_explicit_overrides(config, npu_dispatcher, policy):
 @pytest.mark.parametrize("name,precision,error", [
     ("rms_norm", MixedPrecisionPolicy.FP32, "rms_norm override requires BF16 on NPU"),
     ("mhc_post", MixedPrecisionPolicy.BF16, "explicit mhc_post override"),
+    ("sli_kl_loss", MixedPrecisionPolicy.BF16, "positive indexer_kl_loss_coeff"),
 ])
 def test_non_auto_rejects_incompatible_override(config, npu_dispatcher, kind, name, precision, error):
     overrides = {name: f"test::{name}"}
@@ -228,6 +229,73 @@ def test_unpooled_compressor_gathers_projected_rows_before_trimming(config, npu_
     kv, window = model.layers[1].attn.pre_attention_ops._window_kv(x, metadata)
     assert kv is x and window is None
     assert len(gathered) == 1
+
+
+def test_fused_mla_reuses_indexer_projections_and_skips_unsupervised_kl(config, monkeypatch, npu_dispatcher):
+    text = config.text_config
+    text.head_dim, text.sliding_window, text.index_head_dim = 512, 128, 128
+    text.index_topk, text.indexer_kl_loss_coeff = 512, 0.25
+    text.index_source_layer_ids, text.candidate_source_layer_id = [1, 2], 1
+    ids = torch.tensor([[4, 5, 6, 7]])
+    slots = torch.zeros((ids.numel(), 1, 1), dtype=torch.int32)
+    pool = slots.new_zeros((ids.numel(), 1, text.candidate_topk_blocks))
+    reindex = Mock(return_value=slots)
+    kl = Mock(side_effect=lambda q, k, w, *args, **kwargs: q.float().sum() + k.float().sum() + w.sum())
+    npu_dispatcher({
+        "sparse_flash_mla": lambda q, *args, **kwargs: q,
+        "lightning_indexer_v2": lambda *args, **kwargs: (slots, pool),
+        "sparse_lightning_indexer": reindex,
+        "sli_kl_loss": kl,
+    })
+    with TurboDeepseekV41ForCausalLM.init_context(config, EngineConfig()):
+        model = TurboDeepseekV41ForCausalLM._from_config(config)
+        model.on_parallelized({"sp": {"sp_size": 1, "sp_group": None, "sp_rank": 0}})
+    windows = Mock(wraps=attention.get_window_topk_idxs)
+    monkeypatch.setattr(attention, "get_window_topk_idxs", windows)
+    monkeypatch.setattr(modeling_deepseek_v41, "get_window_topk_idxs", windows)
+    supervised = torch.ones_like(ids, dtype=torch.bool)
+    model.eval()(input_ids=ids)
+    model.train()(input_ids=ids, attention_mask=torch.arange(1, 5)[None], loss_mask=supervised)
+    segments = torch.tensor([[1, 1, 2, 2]])
+    reindex.reset_mock()
+    empty = model(input_ids=ids, attention_mask=segments, loss_mask=~supervised)
+    reindex.assert_called_once()
+    assert reindex.call_args.args[4] is pool
+    windows.assert_not_called()
+    assert empty.auxiliary_loss_sum.item() == 0
+    params = [p for layer in model.layers[1:] for p in layer.attn.indexer.parameters()]
+    assert all(g.count_nonzero() == 0 for g in torch.autograd.grad(empty.auxiliary_loss_sum, params))
+
+    projections = []
+    for layer in model.layers[1:]:
+        indexer = layer.attn.indexer
+        for module in (layer.attn_norm, layer.attn.wq_a, indexer.wq_b, indexer.weights_proj):
+            spy = Mock(wraps=module.forward)
+            monkeypatch.setattr(module, "forward", spy)
+            projections.append(spy)
+    supervised[:, :3] = False
+    gather = Mock(wraps=attention._select_kv_rows)
+    monkeypatch.setattr(attention, "_select_kv_rows", gather)
+    output = model(input_ids=ids, attention_mask=segments, loss_mask=supervised)
+    assert [call.args[1].size(1) for call in gather.call_args_list] == [1, 1, 1, 1]
+    probabilities = kl.call_args.args[4]
+    assert probabilities.size(0) == 4 and not probabilities[:3].any() and probabilities[3].any()
+    assert output["auxiliary_loss_sum"] is output.auxiliary_loss_sum
+    assert output.to_tuple()[-1] is output.auxiliary_loss_sum
+    assert reindex.call_count == 2
+    for name in ("cu_seqlens_q", "cu_seqlens_k", "cmp_residual_k"):
+        assert reindex.call_args.kwargs[name] is kl.call_args.kwargs[name]
+    assert windows.call_count == 2
+    for spy in projections:
+        spy.assert_called_once()
+    torch.testing.assert_close(output.logits, empty.logits)
+    numerator = output.auxiliary_loss_sum
+    total = model.on_lm_loss(torch.tensor(1.0), output, 3)
+    torch.testing.assert_close(total, 1.0 + numerator / 3)
+    assert output.auxiliary_loss_sum is None and "auxiliary_loss_sum" not in output
+    total.backward()
+    for name, param in model.named_parameters():
+        assert (param.grad is not None) == (".indexer." in name), name
 
 
 @pytest.mark.parametrize("field,value", [("index_topk", 4096), ("candidate_block_size", 3)])

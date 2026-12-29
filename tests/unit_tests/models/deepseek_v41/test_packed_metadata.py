@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from torchturbo.engine.backends.fsdp2.backend import FSDP2Backend
 from torchturbo.engine.config import EngineConfig
 from torchturbo.models.deepseek_v41 import TurboDeepseekV41ForCausalLM, packed_metadata
 from torchturbo.models.deepseek_v41.attention import SequenceParallelContext
@@ -164,6 +165,31 @@ def test_mla_batches_sample_local_slots_without_reordering_kl(monkeypatch):
     assert sizes == [7, 7, 2]
     assert group.indices[:, 0].tolist() == [[-1, -1], [0, -1], [0, -1], [0, 1]] * 4
     torch.testing.assert_close(slots, original)
+
+
+def test_sp2_shifted_targets_keep_valid_cross_rank_tokens(model, monkeypatch):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    model._bind_packed_attention({"sparse_flash_mla"}, sp_group=object(), sp_size=2, sp_rank=1)
+    prepared = model.on_prepare_inputs(_batch([5, 3, 3]))
+    padded = ulysses_pad_inputs(prepared, model.get_sequence_parallel_input_slicing_spec(), 2)
+    metadata = model._prepare_metadata(torch.empty(1, 6, 1), None, None, padded["cu_seq_lens_q"])
+    assert prepared["position_ids"].data_ptr() == metadata.position_ids.data_ptr()
+    expected = [[5, 6, 7, 8, -100, 10], [11, -100, 13, 14, -100, -100]]
+    count = 0
+    for rank, targets in enumerate(expected):
+        shifted, normalizers, _ = FSDP2Backend._prepare_loss_labels(
+            [torch.empty(1, 6, 1)],
+            padded["labels"],
+            sp_size=2,
+            sp_group=None,
+            sp_rank=rank,
+            num_items_in_batch=None,
+            cu_seq_lens=padded["cu_seq_lens_q"],
+        )
+        assert shifted[0].tolist() == [targets]
+        assert normalizers[0].item() == 8 * 2
+        count += shifted[0].ne(-100).sum().item()
+    assert count == 8
 
 
 def test_compressed_kv_is_global_causal_and_drops_partial_blocks():
