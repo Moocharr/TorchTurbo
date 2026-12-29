@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat
@@ -112,6 +114,48 @@ def get_unpad_data(attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     if torch.is_inference_mode_enabled() or attention_mask.is_inference():
         return _get_unpad_data.__wrapped__(attention_mask, None)
     return _get_unpad_data(attention_mask, attention_mask._version)
+
+
+@cache
+def packed_sequence_stats(cu: torch.Tensor) -> tuple[int, int]:
+    """Check cumulative lengths and return the valid prefix and longest sample.
+
+    Input preparation and attention share these values even when SP pads the row.
+    Compare offsets directly since int32 differences can overflow on invalid input.
+    """
+    if not isinstance(cu, torch.Tensor) or cu.ndim != 1 or cu.numel() < 2 or cu.dtype != torch.int32:
+        raise ValueError("Packed boundaries must be one-dimensional int32 tensors with at least two entries.")
+    valid = (cu[0] == 0) & torch.all(cu[1:] > cu[:-1])
+    valid, prefix, longest = torch.stack((valid, cu[-1], cu.diff().max())).tolist()
+    if not valid:
+        raise ValueError("Packed boundaries must start at zero and increase.")
+    return prefix, longest
+
+
+def validate_packed_row(inputs: dict[str, Any]) -> torch.Tensor:
+    """Check the device-independent packed SFT row and return its shared Q/K boundaries."""
+    input_ids = inputs["input_ids"]
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        raise ValueError("Packed input_ids must have shape [1, sequence_length].")
+    labels = inputs.get("labels")
+    if labels is not None and labels.shape != input_ids.shape:
+        raise ValueError("Packed labels must align with input_ids.")
+
+    cu_q = inputs["cu_seq_lens_q"]
+    cu_k = inputs.get("cu_seq_lens_k")
+    prefix, longest = packed_sequence_stats(cu_q)
+    if cu_q is not cu_k and (
+        not isinstance(cu_k, torch.Tensor) or cu_k.dtype != torch.int32
+        or cu_q.device != cu_k.device or not torch.equal(cu_q, cu_k)
+    ):
+        raise ValueError("Packed SFT requires identical int32 query and key boundaries.")
+    if prefix > input_ids.shape[-1]:
+        raise ValueError("Packed boundaries must start at zero and increase within the input length, excluding SP padding.")
+    for key in ("max_length_q", "max_length_k"):
+        value = inputs.get(key)
+        if not isinstance(value, int) or value != longest:
+            raise ValueError(f"{key} must be the longest packed sample length as an int.")
+    return cu_q
 
 
 @cache
