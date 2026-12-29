@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +28,7 @@ from ..modules.cpu_resident import NodeSharedCPUResidentParameter
 from ..registry import register_model
 from ..weight_converter import BaseWeightConverter
 from . import attention
-from .attention import SequenceParallelContext
+from .attention import SequenceParallelContext, indexer_attention_loss
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from .engram import prefetch_host_engram
 from .inputs import prepare_packed_inputs
@@ -151,6 +151,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         super().__init__(config)
         self.sequence_parallel: SequenceParallelContext | None = None
         self._sp_hooks: list[RemovableHandle] = []
+        self._indexer_kl_sum: Callable[..., torch.Tensor] | None = None
         self._use_npu_fusions = vars(config).get("_use_npu_fusions", False)
         if config.text_config.engram_host_offload:
             self._prepare_engram_inputs = MethodType(prefetch_host_engram, self)
@@ -186,8 +187,6 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
             if host_layout != reference_host:
                 raise ValueError("DeepSeek V4.1 requires the same Host Engram layout on all ranks.")
             text.validate_attention_layout()
-            if text.indexer_kl_loss_coeff:
-                raise NotImplementedError("Indexer KL requires the KL training kernels.")
             return npu.check_fusion_policy(text, engine_config, sp_size)
 
         use_npu_fusions = collective_check(check_settings)
@@ -220,7 +219,8 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
 
         sp = parallel_context["sp"]
         text = self.config.text_config
-        selected = npu.resolve_fusions(text, sp["sp_size"])
+        resolve = partial(npu.resolve_fusions, text, sp["sp_size"])
+        selected = collective_check(resolve) if text.indexer_kl_loss_coeff else resolve()
         self._bind_packed_attention(selected, **sp)
         npu.apply_patches(self, selected)
 
@@ -246,6 +246,7 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         self._prepare_metadata = partial(
             prepare_metadata, require_boundaries=True, sp_size=sp_size, sp_rank=sp_rank,
         )
+        self._indexer_kl_sum = attention.packed_indexer_kl_sum if "sli_kl_loss" in selected else None
         if sp is not None and self.engram_hash is not None:
             self._sp_hooks.append(self.embed.register_forward_pre_hook(sp.slice_embedding_input))
 
@@ -277,6 +278,31 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
                 self._sp_hooks.append(hook)
             if compressor and attn.compress_ratio == 2:
                 attn.compressor.forward = MethodType(attention.compress_csa2, attn.compressor)
+
+    @wraps(DeepseekV41ForCausalLM.forward)
+    def forward(self, *args: Any, sft_kl_supervised: torch.Tensor | None = None, **kwargs: Any) -> Any:
+        coeff = self.config.text_config.indexer_kl_loss_coeff
+        if not self.training or not coeff:
+            return super().forward(*args, **kwargs)
+
+        return_dict = kwargs.get("return_dict")
+        if return_dict is None:
+            return_dict = self.config.return_dict
+        if self._indexer_kl_sum is None or sft_kl_supervised is None or not return_dict:
+            raise ValueError("Indexer KL training requires the packed Engine SFT input and dict output.")
+
+        # Reuse local query indices across all Indexers and checkpoint replay.
+        rows = sft_kl_supervised[0].nonzero(as_tuple=True)[0]
+        loss_fn = partial(indexer_attention_loss, supervised_rows=rows, kl_sum=self._indexer_kl_sum)
+        outputs = super().forward(*args, attention_loss=loss_fn, **kwargs)
+        numerator = outputs.auxiliary_loss_sum * coeff
+        if self.sequence_parallel is not None:
+            numerator = self.sequence_parallel.reduce_loss(numerator)
+        outputs.auxiliary_loss_sum = numerator
+        return outputs
+
+    def _freeze_fixed_parameters(self) -> None:
+        super()._freeze_fixed_parameters(freeze_indexer=not self.config.text_config.indexer_kl_loss_coeff)
 
     def on_materialized(self) -> None:
         text = self.config.text_config
@@ -310,12 +336,22 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
 
     def get_sequence_parallel_input_slicing_spec(self) -> SequenceParallelInputSlicingSpec:
         """Keep boundary metadata global and slice aligned token inputs."""
+        from ..modules.attention.ulysses import SequencePadding
+
         spec = super().get_sequence_parallel_input_slicing_spec()
         sliced_inputs = (*spec.sliced_inputs, ("inputs_embeds", 1))
         if self.engram_hash is not None:
             # Preserve left context for Engram. Only the token embedding receives sliced IDs.
             sliced_inputs = tuple(entry for entry in sliced_inputs if entry[0] != "input_ids")
-        return replace(spec, sliced_inputs=sliced_inputs)
+        padded_inputs = spec.padded_inputs
+        if self.config.text_config.indexer_kl_loss_coeff:
+            sliced_inputs = (*sliced_inputs, ("sft_kl_supervised", -1))
+            padded_inputs = (*padded_inputs, ("sft_kl_supervised", SequencePadding.ZERO))
+        return replace(
+            spec,
+            sliced_inputs=sliced_inputs,
+            padded_inputs=padded_inputs,
+        )
 
     def on_prepare_inputs(
         self,
@@ -324,5 +360,6 @@ class TurboDeepseekV41ForCausalLM(TurboModel, DeepseekV41ForCausalLM):
         source_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         prepared = super().on_prepare_inputs(inputs, source_inputs=source_inputs)
+        indexer_kl = self.training and bool(self.config.text_config.indexer_kl_loss_coeff)
         sp_size = self.sequence_parallel.size if self.sequence_parallel is not None else 1
-        return prepare_packed_inputs(prepared, sp_size=sp_size)
+        return prepare_packed_inputs(prepared, indexer_kl=indexer_kl, sp_size=sp_size)

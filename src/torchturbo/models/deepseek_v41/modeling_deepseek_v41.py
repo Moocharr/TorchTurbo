@@ -8,8 +8,10 @@ Packed masks use positive sample IDs and zero for padding.
 """
 
 import math
+from dataclasses import dataclass
 from functools import wraps
 from typing import Any, NamedTuple, NoReturn, Optional, Self
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -725,9 +727,27 @@ class DeepseekV41PostAttentionOps(nn.Module):
         return wo_b(o.reshape(bsz, seqlen, -1))
 
 
+class AttentionLossInputs(NamedTuple):
+    """Projections shared by block selection and the optional training objective."""
+
+    query: torch.Tensor
+    original: torch.Tensor
+    compressed: torch.Tensor | None
+    window_slots: torch.Tensor | None
+    selected: torch.Tensor | None
+    index_query: torch.Tensor | None
+    index_key: torch.Tensor | None
+    index_weights: torch.Tensor | None
+    metadata: packed.PackedAttentionMetadata
+
+
 class AttentionOutput(NamedTuple):
     hidden_states: torch.Tensor
     selection: tuple[torch.Tensor, torch.Tensor | None] | None
+    auxiliary_loss: torch.Tensor | None
+
+
+AttentionLoss = Callable[["DeepseekV41Attention", AttentionLossInputs], torch.Tensor]
 
 
 class DeepseekV41Attention(nn.Module):
@@ -791,6 +811,7 @@ class DeepseekV41Attention(nn.Module):
         candidates: Optional[torch.Tensor],
         metadata: packed.PackedAttentionMetadata,
         freqs_cis: torch.Tensor,
+        attention_loss: AttentionLoss | None = None,
         **kwargs,
     ) -> AttentionOutput:
         bsz, seqlen, _ = hidden_states.size()
@@ -806,8 +827,9 @@ class DeepseekV41Attention(nn.Module):
             metadata,
         )
 
-        selection = None
+        selection = index_query = index_weights = None
         if self.indexer is not None and index_k is not None:
+            # TopK and KL share the projections. Only the Indexer receives KL gradients.
             index_query, index_weights = self.indexer.project_queries(
                 hidden_states.detach(), qr.detach(), freqs_cis,
             )
@@ -828,6 +850,14 @@ class DeepseekV41Attention(nn.Module):
         o = self.inner_attention_ops(
             q, kv, window_topk, compress_kv, topk_idxs, self.attn_sink, metadata=metadata,
         )
+        auxiliary_sum = None
+        if attention_loss is not None and self.indexer is not None:
+            inputs = AttentionLossInputs(
+                query=q, original=kv, compressed=compress_kv, window_slots=window_topk,
+                selected=topk_idxs, index_query=index_query, index_key=index_k,
+                index_weights=index_weights, metadata=metadata,
+            )
+            auxiliary_sum = attention_loss(self, inputs)
 
         attn_output = self.post_attention_ops(
             o,
@@ -838,7 +868,7 @@ class DeepseekV41Attention(nn.Module):
             self.wo_a,
             self.wo_b,
         )
-        return AttentionOutput(attn_output, selection)
+        return AttentionOutput(attn_output, selection, auxiliary_sum)
 
     def init_weights(self, init_std: float):
         for linear in [self.wq_a, self.wq_b, self.wkv, self.wo_a, self.wo_b]:
@@ -1001,6 +1031,7 @@ class DecoderOutput(NamedTuple):
     hidden_states: torch.Tensor
     pre_mix: torch.Tensor
     shared: SharedAttentionState
+    auxiliary_loss: torch.Tensor | None
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -1072,6 +1103,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         shared: SharedAttentionState,
         metadata: packed.PackedAttentionMetadata,
         rotary: RotaryFrequencies,
+        attention_loss: AttentionLoss | None = None,
         **kwargs,
     ) -> DecoderOutput:
         """Run the sublayers on the stream after this layer's Engram."""
@@ -1091,6 +1123,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             *shared,
             metadata,
             rotary.yarn if self.attn.compress_ratio else rotary.plain,
+            attention_loss,
         )
         if attention.selection is not None:
             topk, candidates = attention.selection
@@ -1109,7 +1142,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
         hidden_states = self.hc_post(hidden_states, residual, ffn_post, ffn_comb)
-        return DecoderOutput(hidden_states, ffn_pre, shared)
+        return DecoderOutput(hidden_states, ffn_pre, shared, attention.auxiliary_loss)
 
     def init_weights(self, init_std: float):
         for norm in [self.attn_norm, self.ffn_norm]:
@@ -1239,6 +1272,13 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
             nn.init.normal_(module.weight, mean=0.0, std=std)
 
 
+@dataclass
+class DeepseekV41CausalLMOutputWithPast(CausalLMOutputWithPast):
+    """Unnormalized auxiliary loss for the same tokens as the language model loss."""
+
+    auxiliary_loss_sum: torch.Tensor | None = None
+
+
 class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     """DeepSeek V4.1 for causal LM (flat layout, checkpoint-compatible)."""
 
@@ -1295,9 +1335,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.post_init()
         self._freeze_fixed_parameters()
 
-    def _freeze_fixed_parameters(self) -> None:
+    def _freeze_fixed_parameters(self, *, freeze_indexer: bool = True) -> None:
         for module in self.modules():
-            if isinstance(module, DeepseekV41Indexer):
+            if isinstance(module, DeepseekV41Indexer) and freeze_indexer:
                 module.requires_grad_(False)
             elif isinstance(module, DeepseekV41Engram):
                 module.embed.weight.requires_grad_(False)
@@ -1372,9 +1412,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
+        attention_loss: AttentionLoss | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> CausalLMOutputWithPast | tuple:
+    ) -> DeepseekV41CausalLMOutputWithPast | tuple:
         """Run the text backbone on a packed token row or explicit sample IDs."""
         return_dict = return_dict if return_dict is not None else self.config.return_dict
         use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -1412,6 +1453,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
         all_hidden_states = () if output_hidden_states else None
         shared = SharedAttentionState()
+        auxiliary_terms = []
 
         for decoder_layer in self.layers:
             if output_hidden_states:
@@ -1420,12 +1462,14 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             if decoder_layer.engram is not None:
                 hidden_states = decoder_layer.engram(hidden_states, engram_inputs[decoder_layer.engram_hash_index])
 
-            layer_args = (hidden_states, pre_mix, shared, metadata, rotary)
+            layer_args = (hidden_states, pre_mix, shared, metadata, rotary, attention_loss)
             if self.gradient_checkpointing and self.training:
                 output = self._gradient_checkpointing_func(decoder_layer.__call__, *layer_args)
             else:
                 output = decoder_layer(*layer_args)
             hidden_states, pre_mix, shared = output.hidden_states, output.pre_mix, output.shared
+            if output.auxiliary_loss is not None:
+                auxiliary_terms.append(output.auxiliary_loss)
 
         # Collapse the streams with the last layer's delayed FFN pre-mix.
         hidden_states = collapse_hc(hidden_states, pre_mix)
@@ -1452,10 +1496,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 output += (all_hidden_states,)
             return ((loss,) + output) if loss is not None else output
 
-        return CausalLMOutputWithPast(
+        return DeepseekV41CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             past_key_values=None,
             hidden_states=all_hidden_states,
             attentions=None,
+            auxiliary_loss_sum=torch.stack(auxiliary_terms).sum() if auxiliary_terms else None,
         )

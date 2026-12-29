@@ -51,6 +51,10 @@ def check_fusion_policy(text: DeepseekV41TextConfig, engine_config: EngineConfig
         and get_device_runtime().turbo_device is TurboDevice.NPU
     )
     auto = supported and engine_config.ops.policy is OpPolicy.AUTO
+    if not text.indexer_kl_loss_coeff and "sli_kl_loss" in overrides:
+        raise ValueError("Explicit Indexer KL overrides require a positive indexer_kl_loss_coeff.")
+    if text.indexer_kl_loss_coeff and not auto:
+        raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path.")
     if sp_size != 1 and not auto:
         raise NotImplementedError("DeepSeek V4.1 Native training requires SP=1.")
     if not supported:
@@ -94,7 +98,7 @@ def resolve_fusions(text: DeepseekV41TextConfig, sp_size: int) -> dict[str, str]
         try:
             check_mla_config(text)
         except ValueError as exc:
-            if "sparse_flash_mla" in overrides:
+            if "sparse_flash_mla" in overrides or text.indexer_kl_loss_coeff:
                 raise
             logger.info_rank0("DeepSeek V4.1 using native attention: %s", exc)
         else:
@@ -116,12 +120,17 @@ def resolve_fusions(text: DeepseekV41TextConfig, sp_size: int) -> dict[str, str]
             if missing := required - selected.keys():
                 raise ValueError(f"Missing fused Indexer providers: {sorted(missing)}")
         except ValueError as exc:
-            if required & overrides.keys():
+            if text.indexer_kl_loss_coeff or required & overrides.keys():
                 raise
             for name in required:
                 selected.pop(name, None)
             logger.warning_rank0("Native Indexer may use substantial memory for long sequences: %s", exc)
 
+    if text.indexer_kl_loss_coeff:
+        if "sparse_flash_mla" not in selected or "lightning_indexer_v2" not in selected:
+            raise ValueError("Indexer KL requires the fused sparse attention and Lightning Indexer path.")
+        check_indexer_kl_config(text)
+        selected["sli_kl_loss"] = dispatcher.get_impl("sli_kl_loss").op_spec().impl_name
     logger.info_rank0("DeepSeek V4.1 active NPU bindings: %s", selected)
     return selected
 
@@ -217,3 +226,8 @@ def check_indexer_kernels(config: DeepseekV41TextConfig) -> None:
             raise ValueError("Fused Indexer candidate mode requires index_topk <= 2048.")
         if config.candidate_block_size not in (2, 4, 8, 16, 32, 64):
             raise ValueError("Fused Indexer candidate_block_size must be a power of two in [2, 64].")
+
+
+def check_indexer_kl_config(config: DeepseekV41TextConfig) -> None:
+    if config.index_head_dim != 128 or config.index_topk not in (512, 1024, 2048, 4096, 8192):
+        raise ValueError("Fused Indexer KL requires index_head_dim=128 and top-k in {512,1024,2048,4096,8192}.")
