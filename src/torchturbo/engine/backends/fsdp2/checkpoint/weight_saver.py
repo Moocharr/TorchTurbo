@@ -42,9 +42,9 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
     """Record the trained MTP layer count in a copied source ``config.json``.
 
     Training with MTP disabled strips the MTP layers, so the export holds no
-    MTP weights and its config must not declare any. Every other field keeps
-    its source value, and the file stays byte-identical when the MTP layer
-    counts it declares match the runtime config.
+    MTP weights and its config must not declare any. Drop a compression
+    schedule suffix only when it matches the removed layers exactly.
+    A matching MTP layer count leaves the file unchanged.
 
     Args:
         config_path: ``config.json`` copied from the source model.
@@ -64,6 +64,18 @@ def _sync_mtp_layer_count(config_path: Path, runtime_config: dict[str, Any]) -> 
         if key not in source_section or key not in runtime_section:
             continue
         if source_section[key] != runtime_section[key]:
+            # TODO: When exporting trained draft layers, preserve their schedule
+            # alongside their weights. Only handle backbone-only exports here.
+            ratios = source_section.get("compress_ratios")
+            if (
+                runtime_section[key] == 0
+                and isinstance(source_section[key], int)
+                and source_section[key] > 0
+                and isinstance(ratios, list)
+                and len(ratios) >= source_section[key]
+                and ratios[:-source_section[key]] == runtime_section.get("compress_ratios")
+            ):
+                source_section["compress_ratios"] = runtime_section["compress_ratios"]
             source_section[key] = runtime_section[key]
             changed = True
     if changed:

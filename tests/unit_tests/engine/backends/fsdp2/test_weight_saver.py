@@ -143,3 +143,14 @@ def test_hf_export_copies_the_source_config(tmp_path):
     assert json.loads((export / "config.json").read_text()) == expected
     assert (export / "tokenizer_config.json").read_text() == "{}"
     assert (export / "model.safetensors.index.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("ratios", "expected"),
+    [([0, 2, 4], [0, 2]), ([2, 2, 4], [2, 2, 4]), ([0, 2, 4, 4], [0, 2, 4, 4])],
+)
+def test_sync_only_removes_matching_mtp_ratio_suffix(tmp_path, ratios, expected):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"text_config": {"num_nextn_predict_layers": 1, "compress_ratios": ratios}}))
+    _sync_mtp_layer_count(path, {"text_config": {"num_nextn_predict_layers": 0, "compress_ratios": [0, 2]}})
+    assert json.loads(path.read_text())["text_config"] == {"num_nextn_predict_layers": 0, "compress_ratios": expected}
